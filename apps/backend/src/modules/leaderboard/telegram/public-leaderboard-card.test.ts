@@ -231,6 +231,54 @@ describe("renderPublicLeaderboardCard", () => {
     expect(svg).toContain("$40+");
   });
 
+  it("keeps podium crowns, avatars, and names in separate vertical bands", () => {
+    const cases = [
+      ["Al", "Bo", "Cy"],
+      ["AlexanderTheGreat123", "SuperLongDisplayNameXYZ", "José María González de la Cruz"],
+      ["A Very Long Name With Spaces", "Name With Spaces Too", "Another Spaced Name Here"]
+    ];
+    for (const names of cases) {
+      const svg = buildPublicLeaderboardCardSvg({
+        brandName: "SAYU GAMING HUB",
+        prizePoolCents: 1_234_567,
+        endsAt: ENDS,
+        timezone: "America/Chicago",
+        competitionStatus: "ACTIVE",
+        standings: names.map((displayName, index) => standing(index + 1, displayName, 10)),
+        now: NOW
+      });
+      for (const rank of ["1", "2", "3"] as const) {
+        const clip = svg.match(
+          new RegExp(`id="clip-${rank}"><rect x="([\\d.]+)" y="([\\d.]+)" width="([\\d.]+)" height="([\\d.]+)"`)
+        );
+        const avatarClip = svg.match(
+          new RegExp(
+            `id="avatar-clip-${rank}"><rect x="([\\d.]+)" y="([\\d.]+)" width="([\\d.]+)" height="([\\d.]+)"`
+          )
+        );
+        expect(clip, names.join(" / ")).not.toBeNull();
+        expect(avatarClip).not.toBeNull();
+        const nameTop = Number(clip?.[2]);
+        const nameBottom = nameTop + Number(clip?.[4]);
+        const avatarBottom = Number(avatarClip?.[2]) + Number(avatarClip?.[4]);
+        expect(nameTop).toBeGreaterThan(avatarBottom);
+        const block = svg.split(`clip-path="url(#clip-${rank})"`)[1]?.split("</g>")[0] ?? "";
+        const texts = [...block.matchAll(/y="([\d.]+)"[^>]*font-size="([\d.]+)"[^>]*>([^<]*)</g)];
+        expect(texts.length).toBeGreaterThan(0);
+        expect(texts.length).toBeLessThanOrEqual(2);
+        for (const text of texts) {
+          const baseline = Number(text[1]);
+          const size = Number(text[2]);
+          const glyphTop = baseline - size * 0.95;
+          const glyphBottom = baseline + size * 0.25;
+          expect(glyphTop).toBeGreaterThanOrEqual(nameTop - 0.5);
+          expect(glyphBottom).toBeLessThanOrEqual(nameBottom + 0.5);
+          expect(text[3]?.length).toBeGreaterThan(0);
+        }
+      }
+    }
+  });
+
   it("renders digit-containing CRM names without rewriting them to Player", () => {
     const svg = buildPublicLeaderboardCardSvg({
       brandName: "SAYU GAMING HUB",

@@ -668,6 +668,24 @@ export function buildPublicLeaderboardCardSvg(input: LeaderboardCardInput): stri
 </svg>`;
 }
 
+/** Largest size whose two-line glyph box stays inside the name band. */
+function maxPodiumNameSize(
+  bandTop: number,
+  bandBottom: number,
+  baseline: number,
+  maxSize: number,
+  minSize: number,
+  maxLines: number
+): number {
+  for (let size = maxSize; size >= minSize; size -= 1) {
+    const lineH = Math.round(size * 1.08);
+    const glyphTop = baseline - (maxLines - 1) * lineH - Math.ceil(size * 0.95);
+    const glyphBottom = baseline + Math.ceil(size * 0.25);
+    if (glyphTop >= bandTop && glyphBottom <= bandBottom) return size;
+  }
+  return minSize;
+}
+
 function renderPodium(
   first: LeaderboardCardStanding | null,
   second: LeaderboardCardStanding | null,
@@ -688,21 +706,32 @@ function renderPodium(
     }
   ) => {
     const cx = opts.x + opts.w / 2;
+    const cardTop = opts.y + 24;
+    const cardBottom = opts.y + opts.h;
+    // Avatar artwork extends 78px below its origin. Keep a gap, then a name band.
+    const avatarCy = opts.rank === "1" ? opts.y + 28 : opts.y + 36;
+    const avatarBottom = avatarCy + 82;
+    const nameBaseline = cardBottom - 16;
+    const nameBandTop = avatarBottom + 18;
+    const nameBandBottom = cardBottom - 2;
+    const nameBandHeight = nameBandBottom - nameBandTop;
+    const nameMaxSize = maxPodiumNameSize(nameBandTop, nameBandBottom, nameBaseline, opts.nameSize, 30, 2);
     const avatar =
       opts.rank === "1"
-        ? championAvatar(cx, opts.y + 28)
+        ? championAvatar(cx, avatarCy)
         : opts.rank === "2"
-          ? knightAvatar(cx, opts.y + 36)
-          : warriorAvatar(cx, opts.y + 36);
+          ? knightAvatar(cx, avatarCy)
+          : warriorAvatar(cx, avatarCy);
     const name = standing
-      ? `<clipPath id="clip-${opts.rank}"><rect x="${opts.x + 8}" y="${opts.y + opts.h - 92}" width="${opts.w - 16}" height="80"/></clipPath>
-         <g clip-path="url(#clip-${opts.rank})">${nameSvg(standing.displayName, cx, opts.y + opts.h - 16, opts.w - 28, opts.nameSize, 30, 2, fontFamily, "middle")}</g>`
-      : `<text x="${cx}" y="${opts.y + opts.h - 36}" text-anchor="middle" fill="#b7a98a" font-family="${fontFamily}" font-size="28" font-weight="700">OPEN</text>`;
+      ? `<clipPath id="clip-${opts.rank}"><rect x="${opts.x + 8}" y="${nameBandTop}" width="${opts.w - 16}" height="${nameBandHeight}"/></clipPath>
+         <g clip-path="url(#clip-${opts.rank})">${nameSvg(standing.displayName, cx, nameBaseline, opts.w - 28, nameMaxSize, 30, 2, fontFamily, "middle")}</g>`
+      : `<text x="${cx}" y="${nameBaseline}" text-anchor="middle" fill="#b7a98a" font-family="${fontFamily}" font-size="28" font-weight="700">OPEN</text>`;
     return `<g>
-      <rect x="${opts.x}" y="${opts.y + 24}" width="${opts.w}" height="${opts.h - 24}" rx="22" fill="${opts.fill}" stroke="url(#${opts.metal})" stroke-width="${opts.rank === "1" ? 4 : 3}"/>
-      ${medal(cx, opts.y + 24, opts.rank === "1" ? 30 : 26, opts.rank, opts.metal, fontFamily)}
+      <rect x="${opts.x}" y="${cardTop}" width="${opts.w}" height="${opts.h - 24}" rx="22" fill="${opts.fill}" stroke="url(#${opts.metal})" stroke-width="${opts.rank === "1" ? 4 : 3}"/>
+      ${medal(cx, cardTop, opts.rank === "1" ? 30 : 26, opts.rank, opts.metal, fontFamily)}
       ${crown(cx, opts.y - 2, opts.rank === "1" ? 1.15 : 0.9, `url(#${opts.metal})`)}
-      ${avatar}
+      <clipPath id="avatar-clip-${opts.rank}"><rect x="${opts.x}" y="${opts.y - 36}" width="${opts.w}" height="${nameBandTop - 10 - (opts.y - 36)}"/></clipPath>
+      <g clip-path="url(#avatar-clip-${opts.rank})">${avatar}</g>
       ${name}
     </g>`;
   };
