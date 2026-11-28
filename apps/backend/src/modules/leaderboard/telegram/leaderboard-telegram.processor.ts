@@ -10,7 +10,8 @@ import {
   chicagoDateFromOutboxPayload,
   dailyResultIdFromOutboxPayload,
   drawIdFromOutboxPayload,
-  pollIdFromOutboxPayload
+  pollIdFromOutboxPayload,
+  thoughtPostIdFromOutboxPayload
 } from "../../engagement/engagement.service";
 import {
   HttpLeaderboardTelegramClient,
@@ -209,6 +210,15 @@ export class LeaderboardTelegramProcessor {
             return;
           }
           await this.engagement.completePost(pollId, this.client, token);
+          break;
+        }
+        case "POST_ENGAGEMENT_THOUGHT": {
+          const thoughtPostId = thoughtPostIdFromOutboxPayload(row.payloadJson);
+          if (!thoughtPostId) {
+            await this.failPermanent(row.id, integration.id, "ENGAGEMENT_THOUGHT_MISSING", "Engagement thought post id missing");
+            return;
+          }
+          await this.engagement.completeThoughtPost(thoughtPostId, this.client, token);
           break;
         }
         case "CLOSE_ENGAGEMENT_POLL": {

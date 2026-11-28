@@ -143,6 +143,10 @@ export function postPollOutboxKey(pollId: string): string {
   return `eng:post:${pollId}`;
 }
 
+export function postThoughtOutboxKey(postId: string): string {
+  return `eng:thought:${postId}`;
+}
+
 export function closePollOutboxKey(pollId: string): string {
   return `eng:close:${pollId}`;
 }

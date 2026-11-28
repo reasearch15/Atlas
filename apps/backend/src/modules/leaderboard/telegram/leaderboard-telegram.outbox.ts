@@ -461,9 +461,11 @@ export class LeaderboardTelegramOutboxService {
       | "CLOSE_ENGAGEMENT_POLL"
       | "ANNOUNCE_ENGAGEMENT_WINNERS"
       | "RUN_ENGAGEMENT_DAILY_DRAW"
-      | "ANNOUNCE_ENGAGEMENT_DAILY_DRAW";
+      | "ANNOUNCE_ENGAGEMENT_DAILY_DRAW"
+      | "POST_ENGAGEMENT_THOUGHT";
     readonly idempotencyKey: string;
     readonly payloadJson: Record<string, unknown>;
+    readonly resetTerminal?: boolean;
   }): Promise<string> {
     return this.upsertJob({
       workspaceId: input.workspaceId,
@@ -472,7 +474,7 @@ export class LeaderboardTelegramOutboxService {
       jobType: input.jobType,
       idempotencyKey: input.idempotencyKey,
       payloadJson: input.payloadJson,
-      resetTerminal: false
+      resetTerminal: input.resetTerminal ?? false
     });
   }
 

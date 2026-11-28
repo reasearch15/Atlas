@@ -4,7 +4,9 @@ import {
   DRAW_BASE_WEIGHT,
   DRAW_WINNER_COOLDOWN_DRAWS,
   POLL_DURATION_MS,
-  POLL_HEADER_RECENT_THEME_LIMIT
+  POLL_HEADER_RECENT_THEME_LIMIT,
+  POLL_SUPPRESSED_BY_THOUGHT_MODE,
+  type EngagementContentMode
 } from "./engagement.constants";
 import { formatPollHeaderMessage, selectPollHeaderTheme } from "./engagement.poll-header";
 import { selectNativePollMessagesToPrune } from "./engagement.poll-visibility";
@@ -18,12 +20,14 @@ import {
   addChicagoDays,
   listSlotsInRange,
   latestDeclarationChicagoDate,
+  declarationAnchorChicagoDates,
   declarationInstantForChicagoDate,
   isEligibleEngagementDeclarationDate
 } from "./engagement.schedule";
 import {
   closePollOutboxKey,
   postPollOutboxKey,
+  postThoughtOutboxKey,
   countOptionVotes,
   parseStoredOptionCounts,
   nativeCountsFromPollOptions,
@@ -43,6 +47,16 @@ import {
 } from "./engagement.draw";
 import { renderDailyDrawWinnerCard } from "./engagement.draw-card";
 import { shuffleIds, validateQuestionBank, type EngagementQuestionInput } from "./question-bank";
+import { classifyThoughtUpserts, validateThoughtBank, type ThoughtInput } from "./thought-bank";
+import { formatThoughtMessage } from "./thought-messages";
+import { orderThoughtCycle } from "./thought-rotation";
+import {
+  isMissedThoughtSlot,
+  pollBlocksThoughtSlot,
+  selectThoughtSlotsToEnsure,
+  thoughtBlocksPollSlot
+} from "./thought-schedule";
+import { selectThoughtMessagesToPrune } from "./thought-visibility";
 import {
   applyFakePollAnswer,
   LeaderboardTelegramApiError,
@@ -102,6 +116,36 @@ export interface MemoryPoll {
   settledAt: Date | null;
   optionCounts: number[] | null;
   winningOptionIndex: number | null;
+  lastError: string | null;
+}
+
+export interface MemoryThought {
+  id: string;
+  externalId: string;
+  category: string;
+  text: string;
+  active: boolean;
+}
+
+export interface MemoryThoughtPost {
+  id: string;
+  workspaceId: string;
+  ownerCoadminUserId: string;
+  botIntegrationId: string;
+  slotKey: string;
+  opensAt: Date;
+  chicagoDate: string;
+  status: "SCHEDULED" | "POSTING" | "POSTED" | "SKIPPED" | "FAILED";
+  thoughtId: string | null;
+  cycleId: string | null;
+  thoughtText: string | null;
+  category: string | null;
+  channelId: string | null;
+  telegramMessageId: string | null;
+  postedAt: Date | null;
+  telegramDeletedAt: Date | null;
+  deleteError: string | null;
+  lastError: string | null;
 }
 
 interface CycleItem {
@@ -188,7 +232,9 @@ type ChannelClient = Pick<LeaderboardTelegramClient, "sendMessage" | "editMessag
 
 export class MemoryEngagementRuntime {
   public readonly questions: MemoryQuestion[] = [];
+  public readonly thoughts: MemoryThought[] = [];
   public readonly polls: MemoryPoll[] = [];
+  public readonly thoughtPosts: MemoryThoughtPost[] = [];
   public readonly votes: VoteRow[] = [];
   public readonly ledger: LedgerRow[] = [];
   public readonly results: MemoryDailyResult[] = [];
@@ -228,13 +274,22 @@ export class MemoryEngagementRuntime {
     exhaustedAt: Date | null;
     items: CycleItem[];
   }> = [];
+  public readonly thoughtCycles: Array<{
+    id: string;
+    ownerCoadminUserId: string;
+    workspaceId: string;
+    cycleNumber: number;
+    exhaustedAt: Date | null;
+    items: Array<{ id: string; cycleId: string; thoughtId: string; drawOrder: number; usedAt: Date | null }>;
+  }> = [];
   private chain: Promise<unknown> = Promise.resolve();
 
   public constructor(
     private readonly random = Math.random,
     private readonly client?: ChannelClient,
     private readonly telegramState?: FakeLeaderboardTelegramState,
-    private readonly rng: WheelRng = createCryptoWheelRng()
+    private readonly rng: WheelRng = createCryptoWheelRng(),
+    public contentMode: EngagementContentMode = "POLL"
   ) {}
 
   private lock<T>(fn: () => T | Promise<T>): Promise<T> {
@@ -259,6 +314,17 @@ export class MemoryEngagementRuntime {
     return this.questions;
   }
 
+  public importThoughts(rows: readonly ThoughtInput[]): { thoughts: MemoryThought[]; plan: ReturnType<typeof classifyThoughtUpserts> } {
+    const validated = validateThoughtBank(rows);
+    const plan = classifyThoughtUpserts(this.thoughts, validated);
+    for (const row of validated) {
+      const existing = this.thoughts.find((thought) => thought.externalId === row.externalId);
+      if (existing) Object.assign(existing, row);
+      else this.thoughts.push({ id: randomUUID(), ...row });
+    }
+    return { thoughts: this.thoughts, plan };
+  }
+
   public addWheelClaim(input: Omit<MemoryFreeplayClaim, "id" | "source"> & { source?: "WHEEL" }): MemoryFreeplayClaim {
     const row: MemoryFreeplayClaim = {
       id: randomUUID(),
@@ -277,8 +343,13 @@ export class MemoryEngagementRuntime {
     await this.lock(async () => {
       for (const integration of this.integrations) {
         if (integration.disconnectedAt || !integration.postingEnabled || !integration.channelId) continue;
-        this.ensureSlots(integration, now);
-        await this.postDue(integration, now);
+        if (this.contentMode === "THOUGHT") {
+          this.suppressUnsentPolls(integration.id);
+          await this.ensureAndPostThoughts(integration, now);
+        } else {
+          this.ensureSlots(integration, now);
+          await this.postDue(integration, now);
+        }
         await this.closeDue(integration, now);
         await this.drawDue(integration, now);
       }
@@ -497,7 +568,8 @@ export class MemoryEngagementRuntime {
         closeEditedAt: null,
         settledAt: null,
         optionCounts: null,
-        winningOptionIndex: null
+        winningOptionIndex: null,
+        lastError: null
       });
     }
   }
@@ -511,6 +583,10 @@ export class MemoryEngagementRuntime {
         p.closesAt.getTime() > now.getTime()
     );
     for (const poll of due) {
+      const thought = this.thoughtPosts.find(
+        (post) => post.ownerCoadminUserId === poll.ownerCoadminUserId && post.slotKey === poll.slotKey
+      );
+      if (thoughtBlocksPollSlot(thought)) continue;
       if (poll.status === "SCHEDULED") {
         poll.status = "POSTING";
         const drawn = this.drawNextQuestion(poll.ownerCoadminUserId, poll.workspaceId, now);
@@ -522,6 +598,17 @@ export class MemoryEngagementRuntime {
         poll.option3 = drawn.question.option3;
         poll.option4 = drawn.question.option4;
         poll.category = drawn.question.category;
+        poll.lastError = null;
+        const scheduledThought = this.thoughtPosts.find(
+          (post) =>
+            post.ownerCoadminUserId === poll.ownerCoadminUserId &&
+            post.slotKey === poll.slotKey &&
+            post.status === "SCHEDULED"
+        );
+        if (scheduledThought) {
+          scheduledThought.status = "SKIPPED";
+          scheduledThought.lastError = "skipped:poll-mode";
+        }
       }
       this.enqueue("POST_ENGAGEMENT_POLL", postPollOutboxKey(poll.id), { pollId: poll.id });
       if (this.client && integration.channelId && poll.questionText && poll.option1) {
@@ -723,7 +810,14 @@ export class MemoryEngagementRuntime {
     const pollDates = this.polls
       .filter((p) => p.ownerCoadminUserId === integration.ownerCoadminUserId)
       .map((p) => p.chicagoDate);
-    if (!isEligibleEngagementDeclarationDate(chicagoDate, pollDates)) return;
+    const thoughtDates = this.thoughtPosts
+      .filter((post) => post.ownerCoadminUserId === integration.ownerCoadminUserId && post.status === "POSTED")
+      .map((post) => post.chicagoDate);
+    const anchors = declarationAnchorChicagoDates({
+      pollChicagoDates: pollDates,
+      postedThoughtChicagoDates: thoughtDates
+    });
+    if (!isEligibleEngagementDeclarationDate(chicagoDate, anchors)) return;
     const existing = this.draws.find(
       (row) => row.ownerCoadminUserId === integration.ownerCoadminUserId && row.chicagoDate === chicagoDate
     );
@@ -888,6 +982,209 @@ export class MemoryEngagementRuntime {
     draw.announcedAt = now;
     draw.status = "ANNOUNCED";
     this.completeOutbox(dailyDrawAnnounceOutboxKey(integration.ownerCoadminUserId, draw.chicagoDate));
+  }
+
+  private suppressUnsentPolls(botIntegrationId: string): void {
+    for (const poll of this.polls) {
+      if (poll.botIntegrationId !== botIntegrationId || poll.telegramMessageId) continue;
+      if (poll.status === "SCHEDULED" || poll.status === "POSTING") {
+        poll.status = "SCHEDULED";
+        poll.lastError = POLL_SUPPRESSED_BY_THOUGHT_MODE;
+      }
+    }
+  }
+
+  private async ensureAndPostThoughts(
+    integration: (typeof this.integrations)[number],
+    now: Date
+  ): Promise<void> {
+    const wanted = selectThoughtSlotsToEnsure(now);
+    const current = wanted.find((slot) => slot.opensAt.getTime() <= now.getTime()) ?? null;
+    for (const post of this.thoughtPosts) {
+      if (post.ownerCoadminUserId !== integration.ownerCoadminUserId) continue;
+      if (post.telegramMessageId) continue;
+      if (post.status !== "SCHEDULED" && post.status !== "POSTING") continue;
+      if (isMissedThoughtSlot(post.opensAt, current?.opensAt ?? null)) {
+        post.status = "SKIPPED";
+        post.lastError = "missed-slot";
+      }
+    }
+    for (const slot of wanted) {
+      if (this.thoughtPosts.some((post) => post.ownerCoadminUserId === integration.ownerCoadminUserId && post.slotKey === slot.slotKey)) {
+        continue;
+      }
+      const poll = this.polls.find(
+        (row) => row.ownerCoadminUserId === integration.ownerCoadminUserId && row.slotKey === slot.slotKey
+      );
+      if (pollBlocksThoughtSlot(poll)) continue;
+      this.thoughtPosts.push({
+        id: randomUUID(),
+        workspaceId: integration.workspaceId,
+        ownerCoadminUserId: integration.ownerCoadminUserId,
+        botIntegrationId: integration.id,
+        slotKey: slot.slotKey,
+        opensAt: slot.opensAt,
+        chicagoDate: slot.chicagoDate,
+        status: "SCHEDULED",
+        thoughtId: null,
+        cycleId: null,
+        thoughtText: null,
+        category: null,
+        channelId: integration.channelId,
+        telegramMessageId: null,
+        postedAt: null,
+        telegramDeletedAt: null,
+        deleteError: null,
+        lastError: null
+      });
+    }
+    if (!current) return;
+    const post = this.thoughtPosts.find(
+      (row) => row.ownerCoadminUserId === integration.ownerCoadminUserId && row.slotKey === current.slotKey
+    );
+    if (!post || post.status === "POSTED" || post.status === "SKIPPED" || post.status === "FAILED") return;
+    if (post.status === "SCHEDULED") {
+      try {
+        const drawn = this.drawNextThought(post.ownerCoadminUserId, post.workspaceId, now);
+        post.status = "POSTING";
+        post.thoughtId = drawn.thought.id;
+        post.cycleId = drawn.cycleId;
+        post.thoughtText = drawn.thought.text;
+        post.category = drawn.thought.category;
+        post.lastError = null;
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("No active engagement thoughts")) {
+          post.lastError = "no-active-thoughts";
+          return;
+        }
+        throw error;
+      }
+    }
+    this.enqueue("POST_ENGAGEMENT_THOUGHT", postThoughtOutboxKey(post.id), { thoughtPostId: post.id });
+    if (!this.client || !post.channelId || !post.thoughtText) return;
+    if (!post.telegramMessageId) {
+      const sent = await this.client.sendMessage(
+        integration.botToken,
+        post.channelId,
+        formatThoughtMessage(post.thoughtText)
+      );
+      post.telegramMessageId = String(sent.messageId);
+    }
+    post.status = "POSTED";
+    post.postedAt = post.postedAt ?? now;
+    this.completeOutbox(postThoughtOutboxKey(post.id));
+    await this.pruneExcessVisibleThoughts(integration);
+  }
+
+  public queueDrawThought(
+    ownerCoadminUserId: string,
+    workspaceId: string,
+    now: Date
+  ): Promise<{ cycleId: string; thought: MemoryThought }> {
+    return this.lock(() => this.drawNextThought(ownerCoadminUserId, workspaceId, now));
+  }
+
+  public drawNextThought(
+    ownerCoadminUserId: string,
+    workspaceId: string,
+    now: Date
+  ): { cycleId: string; thought: MemoryThought } {
+    const active = this.thoughts.filter((thought) => thought.active);
+    if (active.length === 0) throw new Error("No active engagement thoughts");
+    let cycle = this.thoughtCycles.find((row) => row.ownerCoadminUserId === ownerCoadminUserId && !row.exhaustedAt);
+    if (!cycle || cycle.items.every((item) => item.usedAt)) {
+      if (cycle) cycle.exhaustedAt = now;
+      cycle = this.createThoughtCycle(ownerCoadminUserId, workspaceId, now, active);
+    }
+    const unused = cycle.items.filter((item) => !item.usedAt).sort((a, b) => a.drawOrder - b.drawOrder);
+    for (const item of unused) {
+      item.usedAt = now;
+      const thought = active.find((row) => row.id === item.thoughtId);
+      if (!thought) continue;
+      if (cycle.items.every((row) => row.usedAt)) cycle.exhaustedAt = now;
+      return { cycleId: cycle.id, thought };
+    }
+    cycle.exhaustedAt = now;
+    const next = this.createThoughtCycle(ownerCoadminUserId, workspaceId, now, active);
+    const item = next.items.filter((row) => !row.usedAt).sort((a, b) => a.drawOrder - b.drawOrder)[0];
+    if (!item) throw new Error("Failed to draw an engagement thought");
+    item.usedAt = now;
+    const thought = active.find((row) => row.id === item.thoughtId);
+    if (!thought) throw new Error("Failed to draw an engagement thought");
+    if (next.items.every((row) => row.usedAt)) next.exhaustedAt = now;
+    return { cycleId: next.id, thought };
+  }
+
+  private createThoughtCycle(
+    ownerCoadminUserId: string,
+    workspaceId: string,
+    now: Date,
+    active: MemoryThought[]
+  ) {
+    const recent = this.thoughtPosts
+      .filter((post) => post.ownerCoadminUserId === ownerCoadminUserId && post.status === "POSTED" && post.thoughtId)
+      .sort((a, b) => (a.postedAt?.getTime() ?? 0) - (b.postedAt?.getTime() ?? 0))
+      .map((post) => post.thoughtId!)
+      .slice(-3);
+    const last = this.thoughtCycles
+      .filter((cycle) => cycle.ownerCoadminUserId === ownerCoadminUserId)
+      .sort((a, b) => b.cycleNumber - a.cycleNumber)[0];
+    const ordered = orderThoughtCycle(active, recent, this.random);
+    const cycle = {
+      id: randomUUID(),
+      ownerCoadminUserId,
+      workspaceId,
+      cycleNumber: (last?.cycleNumber ?? 0) + 1,
+      exhaustedAt: null as Date | null,
+      items: ordered.map((thought, drawOrder) => ({
+        id: randomUUID(),
+        cycleId: "",
+        thoughtId: thought.id,
+        drawOrder,
+        usedAt: null as Date | null
+      }))
+    };
+    cycle.items.forEach((item) => {
+      item.cycleId = cycle.id;
+    });
+    this.thoughtCycles.push(cycle);
+    return cycle;
+  }
+
+  private async pruneExcessVisibleThoughts(integration: (typeof this.integrations)[number]): Promise<void> {
+    if (!integration.channelId || !this.client?.deleteMessage) return;
+    const visible = this.thoughtPosts.flatMap((post) => {
+      if (post.ownerCoadminUserId !== integration.ownerCoadminUserId || post.channelId !== integration.channelId) {
+        return [];
+      }
+      const channel = post.channelId;
+      const messageId = post.telegramMessageId;
+      if (!channel || !messageId) return [];
+      return [
+        {
+          id: post.id,
+          channelId: channel,
+          telegramMessageId: messageId,
+          postedAt: post.postedAt,
+          telegramDeletedAt: post.telegramDeletedAt
+        }
+      ];
+    });
+    for (const old of selectThoughtMessagesToPrune(visible)) {
+      const post = this.thoughtPosts.find((row) => row.id === old.id);
+      if (!post || post.telegramMessageId !== old.telegramMessageId) continue;
+      const deleted = await this.deleteChannelMessageBestEffort(
+        integration.botToken,
+        old.channelId,
+        Number(old.telegramMessageId)
+      );
+      if (deleted) {
+        post.telegramDeletedAt = new Date();
+        post.deleteError = null;
+      } else {
+        post.deleteError = "telegram-delete-failed";
+      }
+    }
   }
 
   private enqueue(jobType: string, idempotencyKey: string, payload: Record<string, unknown>): void {

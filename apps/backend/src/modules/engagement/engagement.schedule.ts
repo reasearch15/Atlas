@@ -78,13 +78,28 @@ export function firstEligibleDeclarationChicagoDate(pollChicagoDates: readonly s
   return first;
 }
 
-/** True when `chicagoDate` is on/after the first poll scoring date. No polls → never eligible. */
+/**
+ * True when `chicagoDate` is on/after the first anchor scoring date.
+ * An empty anchor list means the coadmin has never started engagement content.
+ */
 export function isEligibleEngagementDeclarationDate(
   chicagoDate: string,
-  pollChicagoDates: readonly string[]
+  anchorChicagoDates: readonly string[]
 ): boolean {
-  const first = firstEligibleDeclarationChicagoDate(pollChicagoDates);
+  const first = firstEligibleDeclarationChicagoDate(anchorChicagoDates);
   return first != null && chicagoDate >= first;
+}
+
+/**
+ * Existing coadmins keep the original poll-row boundary.
+ * Coadmins with no poll rows become eligible on the Chicago date of their first posted thought.
+ */
+export function declarationAnchorChicagoDates(input: {
+  readonly pollChicagoDates: readonly string[];
+  readonly postedThoughtChicagoDates: readonly string[];
+}): readonly string[] {
+  if (input.pollChicagoDates.length > 0) return input.pollChicagoDates;
+  return input.postedThoughtChicagoDates;
 }
 
 /** Most recently reached 11 PM Chicago date (inclusive). */

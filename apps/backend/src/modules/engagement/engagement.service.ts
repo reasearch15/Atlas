@@ -6,7 +6,10 @@ import {
   DRAW_BASE_WEIGHT,
   DRAW_WINNER_COOLDOWN_DRAWS,
   POLL_DURATION_MS,
-  POLL_HEADER_RECENT_THEME_LIMIT
+  POLL_HEADER_RECENT_THEME_LIMIT,
+  POLL_SUPPRESSED_BY_THOUGHT_MODE,
+  THOUGHT_REPEAT_LOOKBACK,
+  type EngagementContentMode
 } from "./engagement.constants";
 import { formatPollHeaderMessage, selectPollHeaderTheme } from "./engagement.poll-header";
 import { selectNativePollMessagesToPrune } from "./engagement.poll-visibility";
@@ -14,6 +17,7 @@ import {
   addChicagoDays,
   listSlotsInRange,
   latestDeclarationChicagoDate,
+  declarationAnchorChicagoDates,
   declarationInstantForChicagoDate,
   isEligibleEngagementDeclarationDate,
   scoringChicagoDateForInstant
@@ -21,6 +25,7 @@ import {
 import {
   closePollOutboxKey,
   postPollOutboxKey,
+  postThoughtOutboxKey,
   countOptionVotes,
   parseStoredOptionCounts,
   nativeCountsFromPollOptions,
@@ -40,6 +45,17 @@ import {
 } from "./engagement.draw";
 import { renderDailyDrawWinnerCard } from "./engagement.draw-card";
 import { shuffleIds, validateQuestionBank, type EngagementQuestionInput } from "./question-bank";
+import { planPollMessageCleanup, type PollCleanupPlan } from "./engagement.poll-cleanup";
+import { classifyThoughtUpserts, type ThoughtUpsertPlan, type ValidatedThought } from "./thought-bank";
+import { formatThoughtMessage } from "./thought-messages";
+import { orderThoughtCycle } from "./thought-rotation";
+import {
+  isMissedThoughtSlot,
+  pollBlocksThoughtSlot,
+  selectThoughtSlotsToEnsure,
+  thoughtBlocksPollSlot
+} from "./thought-schedule";
+import { selectThoughtMessagesToPrune } from "./thought-visibility";
 import {
   parseVoteCallbackData,
   formatClosedPollMessage,
@@ -71,7 +87,8 @@ export class EngagementService {
     private readonly prisma: PrismaClient,
     private readonly outbox?: LeaderboardTelegramOutboxService,
     private readonly freeplay?: FreeplayService,
-    private readonly rng: WheelRng = createCryptoWheelRng()
+    private readonly rng: WheelRng = createCryptoWheelRng(),
+    private readonly contentMode: EngagementContentMode = "POLL"
   ) {}
 
   public async importQuestionBank(rows: readonly EngagementQuestionInput[]): Promise<{ upserted: number }> {
@@ -94,13 +111,39 @@ export class EngagementService {
     return { upserted: validated.length };
   }
 
+  public async importThoughtBank(rows: readonly ValidatedThought[]): Promise<ThoughtUpsertPlan> {
+    const existing = await this.prisma.engagementThought.findMany({
+      select: { externalId: true, category: true, text: true, active: true }
+    });
+    const plan = classifyThoughtUpserts(existing, rows);
+    for (const row of rows) {
+      await this.prisma.engagementThought.upsert({
+        where: { externalId: row.externalId },
+        update: { category: row.category, text: row.text, active: row.active },
+        create: {
+          externalId: row.externalId,
+          category: row.category,
+          text: row.text,
+          active: row.active
+        }
+      });
+    }
+    return plan;
+  }
+
   public async sweep(now = new Date()): Promise<void> {
     const integrations = await this.prisma.leaderboardBotIntegration.findMany({
       where: { disconnectedAt: null, postingEnabled: true, channelId: { not: null } }
     });
     for (const integration of integrations) {
-      await this.ensureSlots(integration, now);
-      await this.enqueueDuePosts(integration, now);
+      if (this.contentMode === "THOUGHT") {
+        await this.suppressUnsentPolls(integration.id);
+        await this.ensureThoughtSlots(integration, now);
+        await this.enqueueDueThoughts(integration, now);
+      } else {
+        await this.ensureSlots(integration, now);
+        await this.enqueueDuePosts(integration, now);
+      }
       await this.closeDuePolls(integration, now);
       await this.enqueueDueDailyDraw(integration, now);
     }
@@ -309,6 +352,13 @@ export class EngagementService {
   ): Promise<void> {
     const poll = await this.prisma.engagementPoll.findUnique({ where: { id: pollId } });
     if (!poll) return;
+    if (this.contentMode === "THOUGHT" && !poll.telegramMessageId) {
+      await this.prisma.engagementPoll.updateMany({
+        where: { id: pollId, telegramMessageId: null, status: { in: ["SCHEDULED", "POSTING"] } },
+        data: { status: "SCHEDULED", lastError: POLL_SUPPRESSED_BY_THOUGHT_MODE }
+      });
+      return;
+    }
     if (!poll.telegramMessageId) {
       if (!poll.channelId || !poll.questionText || !poll.option1 || !client.sendPoll) return;
       if (!poll.telegramHeaderMessageId) {
@@ -577,12 +627,8 @@ export class EngagementService {
     if (!integration || integration.disconnectedAt || !integration.channelId || !integration.postingEnabled) {
       return;
     }
-    const earliestPoll = await this.prisma.engagementPoll.findFirst({
-      where: { ownerCoadminUserId: integration.ownerCoadminUserId },
-      orderBy: { chicagoDate: "asc" },
-      select: { chicagoDate: true }
-    });
-    if (!isEligibleEngagementDeclarationDate(input.chicagoDate, earliestPoll ? [earliestPoll.chicagoDate] : [])) {
+    const anchors = await this.declarationAnchorDates(integration.ownerCoadminUserId);
+    if (!isEligibleEngagementDeclarationDate(input.chicagoDate, anchors)) {
       return;
     }
     const existing = await this.prisma.engagementDailyDraw.findUnique({
@@ -913,9 +959,27 @@ export class EngagementService {
       }
     });
     for (const poll of due) {
+      const thought = await this.prisma.engagementThoughtPost.findUnique({
+        where: {
+          ownerCoadminUserId_slotKey: {
+            ownerCoadminUserId: poll.ownerCoadminUserId,
+            slotKey: poll.slotKey
+          }
+        },
+        select: { status: true }
+      });
+      if (thoughtBlocksPollSlot(thought)) continue;
       if (poll.status === "SCHEDULED") {
         const claimed = await this.prisma.$transaction((tx) => this.claimPostTx(tx, poll.id, now));
         if (!claimed) continue;
+        await this.prisma.engagementThoughtPost.updateMany({
+          where: {
+            ownerCoadminUserId: poll.ownerCoadminUserId,
+            slotKey: poll.slotKey,
+            status: "SCHEDULED"
+          },
+          data: { status: "SKIPPED", lastError: "skipped:poll-mode" }
+        });
       }
       if (!this.outbox) continue;
       await this.outbox.enqueueEngagementJob({
@@ -923,7 +987,8 @@ export class EngagementService {
         ownerCoadminUserId: integration.ownerCoadminUserId,
         jobType: "POST_ENGAGEMENT_POLL",
         idempotencyKey: postPollOutboxKey(poll.id),
-        payloadJson: { pollId: poll.id }
+        payloadJson: { pollId: poll.id },
+        resetTerminal: poll.lastError === POLL_SUPPRESSED_BY_THOUGHT_MODE
       });
     }
   }
@@ -947,7 +1012,8 @@ export class EngagementService {
         option2: drawn.question.option2,
         option3: drawn.question.option3,
         option4: drawn.question.option4,
-        category: drawn.question.category
+        category: drawn.question.category,
+        lastError: null
       }
     });
     return true;
@@ -1157,12 +1223,8 @@ export class EngagementService {
     const chicagoDate = latestDeclarationChicagoDate(now);
     const declareAt = declarationInstantForChicagoDate(chicagoDate);
     if (now.getTime() < declareAt.getTime()) return;
-    const earliestPoll = await this.prisma.engagementPoll.findFirst({
-      where: { ownerCoadminUserId: integration.ownerCoadminUserId },
-      orderBy: { chicagoDate: "asc" },
-      select: { chicagoDate: true }
-    });
-    if (!isEligibleEngagementDeclarationDate(chicagoDate, earliestPoll ? [earliestPoll.chicagoDate] : [])) {
+    const anchors = await this.declarationAnchorDates(integration.ownerCoadminUserId);
+    if (!isEligibleEngagementDeclarationDate(chicagoDate, anchors)) {
       return;
     }
     const existing = await this.prisma.engagementDailyDraw.findUnique({
@@ -1306,6 +1368,425 @@ export class EngagementService {
     }
     return candidates;
   }
+
+  private async declarationAnchorDates(ownerCoadminUserId: string): Promise<readonly string[]> {
+    const earliestPoll = await this.prisma.engagementPoll.findFirst({
+      where: { ownerCoadminUserId },
+      orderBy: { chicagoDate: "asc" },
+      select: { chicagoDate: true }
+    });
+    if (earliestPoll) return [earliestPoll.chicagoDate];
+    const earliestThought = await this.prisma.engagementThoughtPost.findFirst({
+      where: { ownerCoadminUserId, status: "POSTED" },
+      orderBy: { chicagoDate: "asc" },
+      select: { chicagoDate: true }
+    });
+    return declarationAnchorChicagoDates({
+      pollChicagoDates: [],
+      postedThoughtChicagoDates: earliestThought ? [earliestThought.chicagoDate] : []
+    });
+  }
+
+  private async suppressUnsentPolls(botIntegrationId: string): Promise<void> {
+    await this.prisma.engagementPoll.updateMany({
+      where: {
+        botIntegrationId,
+        telegramMessageId: null,
+        status: { in: ["SCHEDULED", "POSTING"] }
+      },
+      data: { status: "SCHEDULED", lastError: POLL_SUPPRESSED_BY_THOUGHT_MODE }
+    });
+  }
+
+  private async ensureThoughtSlots(
+    integration: {
+      id: string;
+      workspaceId: string;
+      ownerCoadminUserId: string;
+      channelId: string | null;
+    },
+    now: Date
+  ): Promise<void> {
+    const wanted = selectThoughtSlotsToEnsure(now);
+    const current = wanted[0] ?? null;
+    const existing = await this.prisma.engagementThoughtPost.findMany({
+      where: { ownerCoadminUserId: integration.ownerCoadminUserId }
+    });
+    for (const post of existing) {
+      if (post.status !== "SCHEDULED" && post.status !== "POSTING") continue;
+      if (post.telegramMessageId) continue;
+      if (!isMissedThoughtSlot(post.opensAt, current?.opensAt ?? null)) continue;
+      await this.prisma.engagementThoughtPost.updateMany({
+        where: { id: post.id, status: { in: ["SCHEDULED", "POSTING"] }, telegramMessageId: null },
+        data: { status: "SKIPPED", lastError: "missed-slot" }
+      });
+    }
+    for (const slot of wanted) {
+      if (existing.some((post) => post.slotKey === slot.slotKey)) continue;
+      const poll = await this.prisma.engagementPoll.findUnique({
+        where: {
+          ownerCoadminUserId_slotKey: {
+            ownerCoadminUserId: integration.ownerCoadminUserId,
+            slotKey: slot.slotKey
+          }
+        },
+        select: { status: true, telegramMessageId: true, telegramPollId: true }
+      });
+      if (pollBlocksThoughtSlot(poll)) continue;
+      try {
+        await this.prisma.engagementThoughtPost.create({
+          data: {
+            workspaceId: integration.workspaceId,
+            ownerCoadminUserId: integration.ownerCoadminUserId,
+            botIntegrationId: integration.id,
+            slotKey: slot.slotKey,
+            opensAt: slot.opensAt,
+            chicagoDate: slot.chicagoDate,
+            status: "SCHEDULED",
+            channelId: integration.channelId
+          }
+        });
+      } catch (error) {
+        if (!isUniqueViolation(error)) throw error;
+      }
+    }
+  }
+
+  private async enqueueDueThoughts(
+    integration: { id: string; workspaceId: string; ownerCoadminUserId: string },
+    now: Date
+  ): Promise<void> {
+    const current = selectThoughtSlotsToEnsure(now)[0];
+    if (!current || current.opensAt.getTime() > now.getTime()) return;
+    const post = await this.prisma.engagementThoughtPost.findUnique({
+      where: {
+        ownerCoadminUserId_slotKey: {
+          ownerCoadminUserId: integration.ownerCoadminUserId,
+          slotKey: current.slotKey
+        }
+      }
+    });
+    if (!post || post.status === "POSTED" || post.status === "SKIPPED" || post.status === "FAILED") return;
+    if (post.status === "SCHEDULED") {
+      try {
+        const claimed = await this.prisma.$transaction((tx) => this.claimThoughtTx(tx, post.id, now));
+        if (!claimed) return;
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("No active engagement thoughts")) {
+          await this.prisma.engagementThoughtPost.updateMany({
+            where: { id: post.id, status: "SCHEDULED" },
+            data: { lastError: "no-active-thoughts" }
+          });
+          return;
+        }
+        throw error;
+      }
+    }
+    if (!this.outbox) return;
+    await this.outbox.enqueueEngagementJob({
+      workspaceId: integration.workspaceId,
+      ownerCoadminUserId: integration.ownerCoadminUserId,
+      jobType: "POST_ENGAGEMENT_THOUGHT",
+      idempotencyKey: postThoughtOutboxKey(post.id),
+      payloadJson: { thoughtPostId: post.id }
+    });
+  }
+
+  private async claimThoughtTx(tx: Prisma.TransactionClient, postId: string, now: Date): Promise<boolean> {
+    const claimed = await tx.engagementThoughtPost.updateMany({
+      where: { id: postId, status: "SCHEDULED" },
+      data: { status: "POSTING", lastError: null }
+    });
+    if (claimed.count !== 1) return false;
+    const post = await tx.engagementThoughtPost.findUnique({ where: { id: postId } });
+    if (!post) return false;
+    const drawn = await this.drawNextThoughtTx(tx, post.ownerCoadminUserId, post.workspaceId, now);
+    await tx.engagementThoughtPost.update({
+      where: { id: postId },
+      data: {
+        thoughtId: drawn.thought.id,
+        cycleId: drawn.cycleId,
+        thoughtText: drawn.thought.text,
+        category: drawn.thought.category
+      }
+    });
+    return true;
+  }
+
+  private async drawNextThoughtTx(
+    tx: Prisma.TransactionClient,
+    ownerCoadminUserId: string,
+    workspaceId: string,
+    now: Date
+  ): Promise<{ cycleId: string; thought: { id: string; text: string; category: string } }> {
+    const active = await tx.engagementThought.findMany({ where: { active: true } });
+    if (active.length === 0) throw new Error("No active engagement thoughts");
+    let cycle = await this.ensureOpenThoughtCycleTx(tx, ownerCoadminUserId, workspaceId, now, active);
+    for (let attempt = 0; attempt < active.length + 2; attempt += 1) {
+      const item = await tx.$queryRaw<Array<{ id: string; thoughtId: string; cycleId: string }>>`
+        SELECT id, thought_id AS "thoughtId", cycle_id AS "cycleId"
+        FROM engagement_thought_cycle_items
+        WHERE cycle_id = ${cycle.id}::uuid AND used_at IS NULL
+        ORDER BY draw_order ASC
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+      `;
+      const chosen = item[0];
+      if (!chosen) {
+        const unused = await tx.engagementThoughtCycleItem.count({ where: { cycleId: cycle.id, usedAt: null } });
+        if (unused > 0) throw new Error("Engagement thought draw contended");
+        await tx.engagementThoughtCycle.updateMany({
+          where: { id: cycle.id, exhaustedAt: null },
+          data: { exhaustedAt: now }
+        });
+        cycle = await this.ensureOpenThoughtCycleTx(tx, ownerCoadminUserId, workspaceId, now, active);
+        continue;
+      }
+      const marked = await tx.engagementThoughtCycleItem.updateMany({
+        where: { id: chosen.id, usedAt: null },
+        data: { usedAt: now }
+      });
+      if (marked.count !== 1) throw new Error("Engagement thought already drawn");
+      const thought = active.find((row) => row.id === chosen.thoughtId);
+      if (!thought) continue;
+      const remaining = await tx.engagementThoughtCycleItem.count({
+        where: { cycleId: chosen.cycleId, usedAt: null }
+      });
+      if (remaining === 0) {
+        await tx.engagementThoughtCycle.update({
+          where: { id: chosen.cycleId },
+          data: { exhaustedAt: now }
+        });
+      }
+      return { cycleId: chosen.cycleId, thought };
+    }
+    throw new Error("Failed to draw an engagement thought");
+  }
+
+  private async ensureOpenThoughtCycleTx(
+    tx: Prisma.TransactionClient,
+    ownerCoadminUserId: string,
+    workspaceId: string,
+    now: Date,
+    active: Array<{ id: string }>
+  ) {
+    const open = await tx.engagementThoughtCycle.findFirst({
+      where: { ownerCoadminUserId, exhaustedAt: null },
+      orderBy: { cycleNumber: "desc" }
+    });
+    if (open) {
+      const unused = await tx.engagementThoughtCycleItem.count({ where: { cycleId: open.id, usedAt: null } });
+      if (unused > 0) return open;
+      await tx.engagementThoughtCycle.updateMany({
+        where: { id: open.id, exhaustedAt: null },
+        data: { exhaustedAt: now }
+      });
+    }
+    try {
+      return await this.createThoughtCycleTx(tx, ownerCoadminUserId, workspaceId, now, active);
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+      const raced = await tx.engagementThoughtCycle.findFirst({
+        where: { ownerCoadminUserId, exhaustedAt: null },
+        orderBy: { cycleNumber: "desc" }
+      });
+      if (!raced) throw error;
+      return raced;
+    }
+  }
+
+  private async createThoughtCycleTx(
+    tx: Prisma.TransactionClient,
+    ownerCoadminUserId: string,
+    workspaceId: string,
+    now: Date,
+    active: Array<{ id: string }>
+  ) {
+    const recent = await tx.engagementThoughtPost.findMany({
+      where: { ownerCoadminUserId, status: "POSTED", thoughtId: { not: null } },
+      orderBy: { postedAt: "desc" },
+      take: THOUGHT_REPEAT_LOOKBACK,
+      select: { thoughtId: true }
+    });
+    const last = await tx.engagementThoughtCycle.findFirst({
+      where: { ownerCoadminUserId },
+      orderBy: { cycleNumber: "desc" }
+    });
+    const cycle = await tx.engagementThoughtCycle.create({
+      data: {
+        workspaceId,
+        ownerCoadminUserId,
+        cycleNumber: (last?.cycleNumber ?? 0) + 1,
+        shuffledAt: now
+      }
+    });
+    const ordered = orderThoughtCycle(
+      active,
+      recent
+        .map((row) => row.thoughtId)
+        .filter((id): id is string => Boolean(id))
+        .reverse(),
+      () => this.rng.nextInt(1_000_000) / 1_000_000
+    );
+    await tx.engagementThoughtCycleItem.createMany({
+      data: ordered.map((thought, drawOrder) => ({
+        cycleId: cycle.id,
+        thoughtId: thought.id,
+        drawOrder
+      }))
+    });
+    return cycle;
+  }
+
+  public async completeThoughtPost(
+    postId: string,
+    client: LeaderboardTelegramClient,
+    token: string
+  ): Promise<void> {
+    const post = await this.prisma.engagementThoughtPost.findUnique({ where: { id: postId } });
+    if (!post) return;
+    if (!post.telegramMessageId) {
+      if (!post.channelId || !post.thoughtText) return;
+      const sent = await client.sendMessage(token, post.channelId, formatThoughtMessage(post.thoughtText));
+      await this.prisma.engagementThoughtPost.updateMany({
+        where: { id: postId, telegramMessageId: null },
+        data: {
+          telegramMessageId: String(sent.messageId),
+          status: "POSTED",
+          postedAt: new Date(),
+          lastError: null
+        }
+      });
+    } else if (post.status !== "POSTED") {
+      await this.prisma.engagementThoughtPost.updateMany({
+        where: { id: postId, status: { not: "POSTED" } },
+        data: { status: "POSTED", postedAt: post.postedAt ?? new Date() }
+      });
+    }
+    const posted = await this.prisma.engagementThoughtPost.findUnique({ where: { id: postId } });
+    if (!posted?.channelId || !posted.telegramMessageId) return;
+    await this.pruneExcessVisibleThoughts({
+      ownerCoadminUserId: posted.ownerCoadminUserId,
+      channelId: posted.channelId,
+      client,
+      token
+    });
+  }
+
+  private async pruneExcessVisibleThoughts(input: {
+    readonly ownerCoadminUserId: string;
+    readonly channelId: string;
+    readonly client: LeaderboardTelegramClient;
+    readonly token: string;
+  }): Promise<void> {
+    const visible = await this.prisma.engagementThoughtPost.findMany({
+      where: {
+        ownerCoadminUserId: input.ownerCoadminUserId,
+        channelId: input.channelId,
+        telegramMessageId: { not: null },
+        telegramDeletedAt: null
+      },
+      select: {
+        id: true,
+        channelId: true,
+        telegramMessageId: true,
+        postedAt: true,
+        telegramDeletedAt: true
+      }
+    });
+    const candidates = visible.flatMap((row) => {
+      if (!row.channelId || !row.telegramMessageId) return [];
+      return [
+        {
+          id: row.id,
+          channelId: row.channelId,
+          telegramMessageId: row.telegramMessageId,
+          postedAt: row.postedAt,
+          telegramDeletedAt: row.telegramDeletedAt
+        }
+      ];
+    });
+    for (const old of selectThoughtMessagesToPrune(candidates)) {
+      const deleted = await this.deleteChannelMessageBestEffort(
+        input.client,
+        input.token,
+        old.channelId,
+        Number(old.telegramMessageId)
+      );
+      if (deleted) {
+        await this.prisma.engagementThoughtPost.updateMany({
+          where: { id: old.id, telegramMessageId: old.telegramMessageId, telegramDeletedAt: null },
+          data: { telegramDeletedAt: new Date(), deleteError: null }
+        });
+      } else {
+        await this.prisma.engagementThoughtPost.updateMany({
+          where: { id: old.id, telegramMessageId: old.telegramMessageId, telegramDeletedAt: null },
+          data: { deleteError: "telegram-delete-failed" }
+        });
+      }
+    }
+  }
+
+  public async planPollChannelCleanup(ownerCoadminUserId: string): Promise<PollCleanupPlan & { readonly ownerCoadminUserId: string }> {
+    const integration = await this.prisma.leaderboardBotIntegration.findUnique({
+      where: { ownerCoadminUserId }
+    });
+    const polls = await this.prisma.engagementPoll.findMany({
+      where: { ownerCoadminUserId },
+      select: {
+        id: true,
+        ownerCoadminUserId: true,
+        botIntegrationId: true,
+        channelId: true,
+        telegramHeaderMessageId: true,
+        telegramMessageId: true,
+        headerChannelDeletedAt: true,
+        pollChannelDeletedAt: true
+      }
+    });
+    const plan = planPollMessageCleanup(
+      polls.map((poll) => ({
+        ...poll,
+        integrationChannelId: integration?.channelId ?? null,
+        integrationDisconnectedAt: integration?.disconnectedAt ?? null
+      }))
+    );
+    return { ownerCoadminUserId, ...plan };
+  }
+
+  public async executePollChannelCleanup(input: {
+    readonly ownerCoadminUserId: string;
+    readonly client: LeaderboardTelegramClient;
+    readonly token: string;
+    readonly confirmed: boolean;
+  }): Promise<{ readonly deleted: number; readonly failed: number }> {
+    if (!input.confirmed) {
+      throw new Error("Poll channel cleanup requires confirmed: true");
+    }
+    const plan = await this.planPollChannelCleanup(input.ownerCoadminUserId);
+    let deleted = 0;
+    let failed = 0;
+    for (const message of plan.deleteMessages) {
+      const ok = await this.deleteChannelMessageBestEffort(
+        input.client,
+        input.token,
+        message.channelId,
+        Number(message.messageId)
+      );
+      const data =
+        message.kind === "header"
+          ? ok
+            ? { headerChannelDeletedAt: new Date(), cleanupLastError: null }
+            : { cleanupLastError: `header:${message.messageId}` }
+          : ok
+            ? { pollChannelDeletedAt: new Date(), cleanupLastError: null }
+            : { cleanupLastError: `poll:${message.messageId}` };
+      await this.prisma.engagementPoll.update({ where: { id: message.pollId }, data });
+      if (ok) deleted += 1;
+      else failed += 1;
+    }
+    return { deleted, failed };
+  }
 }
 
 export async function runEngagementSweepSafely(
@@ -1324,6 +1805,12 @@ export function pollIdFromOutboxPayload(payload: unknown): string | null {
   if (!payload || typeof payload !== "object") return null;
   const pollId = (payload as { pollId?: unknown }).pollId;
   return typeof pollId === "string" ? pollId : null;
+}
+
+export function thoughtPostIdFromOutboxPayload(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const thoughtPostId = (payload as { thoughtPostId?: unknown }).thoughtPostId;
+  return typeof thoughtPostId === "string" ? thoughtPostId : null;
 }
 
 export function dailyResultIdFromOutboxPayload(payload: unknown): string | null {

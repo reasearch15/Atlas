@@ -323,6 +323,7 @@ enum LeaderboardTelegramJobType {
   ANNOUNCE_ENGAGEMENT_WINNERS
   RUN_ENGAGEMENT_DAILY_DRAW
   ANNOUNCE_ENGAGEMENT_DAILY_DRAW
+  POST_ENGAGEMENT_THOUGHT
 }
 
 enum LeaderboardTelegramJobStatus {
@@ -365,6 +366,14 @@ enum EngagementPollStatus {
   CLOSING
   CLOSED
   SETTLED
+  FAILED
+}
+
+enum EngagementThoughtPostStatus {
+  SCHEDULED
+  POSTING
+  POSTED
+  SKIPPED
   FAILED
 }
 
@@ -447,6 +456,8 @@ model Workspace {
   engagementDailyResults EngagementDailyResult[]
   engagementDailyPrizes EngagementDailyPrize[]
   engagementDailyDraws EngagementDailyDraw[]
+  engagementThoughtCycles EngagementThoughtCycle[]
+  engagementThoughtPosts EngagementThoughtPost[]
   pyeCashInvoices PyeCashInvoice[]
 
   @@map("workspaces")
@@ -535,6 +546,8 @@ model User {
   ownedEngagementDailyResults EngagementDailyResult[] @relation("EngagementDailyResultOwner")
   ownedEngagementDailyPrizes EngagementDailyPrize[] @relation("EngagementDailyPrizeOwner")
   ownedEngagementDailyDraws EngagementDailyDraw[] @relation("EngagementDailyDrawOwner")
+  ownedEngagementThoughtCycles EngagementThoughtCycle[] @relation("EngagementThoughtCycleOwner")
+  ownedEngagementThoughtPosts EngagementThoughtPost[] @relation("EngagementThoughtPostOwner")
 
   @@index([username])
   @@index([workspaceId, role])
@@ -1631,6 +1644,7 @@ model LeaderboardBotIntegration {
   engagementPolls               EngagementPoll[]
   engagementDailyResults        EngagementDailyResult[]
   engagementDailyDraws          EngagementDailyDraw[]
+  engagementThoughtPosts        EngagementThoughtPost[]
 
   @@index([workspaceId])
   @@map("leaderboard_bot_integrations")
@@ -2011,6 +2025,9 @@ model EngagementPoll {
   optionCountsJson     Json?                 @map("option_counts_json")
   winningOptionIndex   Int?                  @map("winning_option_index")
   lastError            String?               @map("last_error") @db.VarChar(500)
+  headerChannelDeletedAt DateTime?           @map("header_channel_deleted_at")
+  pollChannelDeletedAt DateTime?             @map("poll_channel_deleted_at")
+  cleanupLastError     String?               @map("cleanup_last_error") @db.VarChar(500)
   createdAt            DateTime              @default(now()) @map("created_at")
   updatedAt            DateTime              @updatedAt @map("updated_at")
   workspace            Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
@@ -2160,6 +2177,92 @@ model EngagementDailyDraw {
   @@unique([ownerCoadminUserId, chicagoDate])
   @@index([ownerCoadminUserId, drawnAt])
   @@map("engagement_daily_draws")
+}
+
+/// Approved daily thought bank. Cycle/use state lives on cycle tables, not here.
+model EngagementThought {
+  id         String   @id @default(uuid()) @db.Uuid
+  externalId String   @unique @map("external_id") @db.VarChar(32)
+  category   String   @db.VarChar(80)
+  text       String   @db.VarChar(4000)
+  active     Boolean  @default(true)
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+  cycleItems EngagementThoughtCycleItem[]
+  posts      EngagementThoughtPost[]
+
+  @@index([active, category])
+  @@map("engagement_thoughts")
+}
+
+/// One shuffled draw cycle per coadmin over the active thought bank.
+model EngagementThoughtCycle {
+  id                 String    @id @default(uuid()) @db.Uuid
+  workspaceId        String    @map("workspace_id") @db.Uuid
+  ownerCoadminUserId String    @map("owner_coadmin_user_id") @db.Uuid
+  cycleNumber        Int       @map("cycle_number")
+  shuffledAt         DateTime  @map("shuffled_at")
+  exhaustedAt        DateTime? @map("exhausted_at")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  workspace          Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  ownerCoadmin       User      @relation("EngagementThoughtCycleOwner", fields: [ownerCoadminUserId], references: [id], onDelete: Restrict)
+  items              EngagementThoughtCycleItem[]
+  posts              EngagementThoughtPost[]
+
+  @@unique([ownerCoadminUserId, cycleNumber])
+  @@index([ownerCoadminUserId, exhaustedAt])
+  @@map("engagement_thought_cycles")
+}
+
+model EngagementThoughtCycleItem {
+  id         String   @id @default(uuid()) @db.Uuid
+  cycleId    String   @map("cycle_id") @db.Uuid
+  thoughtId  String   @map("thought_id") @db.Uuid
+  drawOrder  Int      @map("draw_order")
+  usedAt     DateTime? @map("used_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+  cycle      EngagementThoughtCycle @relation(fields: [cycleId], references: [id], onDelete: Cascade)
+  thought    EngagementThought      @relation(fields: [thoughtId], references: [id], onDelete: Restrict)
+
+  @@unique([cycleId, thoughtId])
+  @@unique([cycleId, drawOrder])
+  @@index([cycleId, usedAt, drawOrder])
+  @@map("engagement_thought_cycle_items")
+}
+
+/// One scheduled/posted Telegram thought message (per coadmin slot). History is kept after channel deletion.
+model EngagementThoughtPost {
+  id                   String                       @id @default(uuid()) @db.Uuid
+  workspaceId          String                       @map("workspace_id") @db.Uuid
+  ownerCoadminUserId   String                       @map("owner_coadmin_user_id") @db.Uuid
+  botIntegrationId     String                       @map("bot_integration_id") @db.Uuid
+  slotKey              String                       @map("slot_key") @db.VarChar(32)
+  opensAt              DateTime                     @map("opens_at")
+  chicagoDate          String                       @map("chicago_date") @db.VarChar(10)
+  status               EngagementThoughtPostStatus  @default(SCHEDULED)
+  thoughtId            String?                      @map("thought_id") @db.Uuid
+  cycleId              String?                      @map("cycle_id") @db.Uuid
+  thoughtText          String?                      @map("thought_text") @db.VarChar(4000)
+  category             String?                      @db.VarChar(80)
+  channelId            String?                      @map("channel_id") @db.VarChar(64)
+  telegramMessageId    String?                      @map("telegram_message_id") @db.VarChar(64)
+  postedAt             DateTime?                    @map("posted_at")
+  telegramDeletedAt    DateTime?                    @map("telegram_deleted_at")
+  deleteError          String?                      @map("delete_error") @db.VarChar(500)
+  lastError            String?                      @map("last_error") @db.VarChar(500)
+  createdAt            DateTime                     @default(now()) @map("created_at")
+  updatedAt            DateTime                     @updatedAt @map("updated_at")
+  workspace            Workspace                    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  ownerCoadmin         User                         @relation("EngagementThoughtPostOwner", fields: [ownerCoadminUserId], references: [id], onDelete: Restrict)
+  botIntegration       LeaderboardBotIntegration    @relation(fields: [botIntegrationId], references: [id], onDelete: Cascade)
+  thought              EngagementThought?           @relation(fields: [thoughtId], references: [id], onDelete: Restrict)
+  cycle                EngagementThoughtCycle?      @relation(fields: [cycleId], references: [id], onDelete: SetNull)
+
+  @@unique([ownerCoadminUserId, slotKey])
+  @@index([ownerCoadminUserId, status, opensAt])
+  @@index([botIntegrationId, status])
+  @@index([ownerCoadminUserId, chicagoDate])
+  @@map("engagement_thought_posts")
 }
 
 enum PyeCashCreationState {

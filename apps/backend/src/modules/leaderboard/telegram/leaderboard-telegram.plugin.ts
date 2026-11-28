@@ -37,7 +37,13 @@ export const leaderboardTelegramPlugin = fp(async (app) => {
     client,
     webhookBaseUrl: app.env.LEADERBOARD_BOT_WEBHOOK_BASE_URL ?? null
   });
-  const engagement = new EngagementService(app.prisma, outbox);
+  const engagement = new EngagementService(
+    app.prisma,
+    outbox,
+    undefined,
+    undefined,
+    app.env.ENGAGEMENT_CONTENT_MODE
+  );
   // `processor` and `lifecycleDomain` reference each other: the domain's projection
   // hooks drive Telegram jobs via the processor, and the processor resumes
   // finalization via the domain (attemptAutoFinalize) once membership verification

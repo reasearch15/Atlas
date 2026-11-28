@@ -72,6 +72,12 @@ const envSchema = z
       .enum(["true", "false"])
       .default("false")
       .transform((value) => value === "true"),
+    /**
+     * Channel engagement content. POLL preserves current production behavior.
+     * THOUGHT posts daily thoughts and stops creating new polls. Does not change
+     * postingEnabled or the 11 PM Freeplay draw.
+     */
+    ENGAGEMENT_CONTENT_MODE: z.enum(["POLL", "THOUGHT"]).default("POLL"),
     /** Off unless explicitly enabled. Missing values must not block Atlas startup. */
     PYE_CASH_ENABLED: z
       .enum(["true", "false"])
