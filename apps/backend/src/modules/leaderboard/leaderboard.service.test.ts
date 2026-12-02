@@ -733,7 +733,7 @@ describe("Phase 1.1 frozen ranking vs prize eligibility", () => {
     expect(store.events.some((e) => e.type === "DEPOSIT_REVERSAL")).toBe(true);
   });
 
-  it("selects prize winners by eligibility without rewriting frozen ranks", async () => {
+  it("includes former non-members without rewriting frozen ranks", async () => {
     const { service, store } = createService();
     const now = chicagoWallTimeToUtc("2024-01-10T12:00:00");
     await enable(service, now);
@@ -812,19 +812,19 @@ describe("Phase 1.1 frozen ranking vs prize eligibility", () => {
       leaderboardRank: number;
     }>;
     expect(winners.map((w) => ({ prizeRank: w.prizeRank, crmContactId: w.crmContactId, leaderboardRank: w.leaderboardRank }))).toEqual([
-      { prizeRank: 1, crmContactId: playerB, leaderboardRank: 2 },
-      { prizeRank: 2, crmContactId: playerC, leaderboardRank: 3 },
-      { prizeRank: 3, crmContactId: playerD, leaderboardRank: 4 }
+      { prizeRank: 1, crmContactId: playerA, leaderboardRank: 1 },
+      { prizeRank: 2, crmContactId: playerB, leaderboardRank: 2 },
+      { prizeRank: 3, crmContactId: playerC, leaderboardRank: 3 }
     ]);
     const payouts = service.getPayouts(frozen.id);
     expect(payouts.map((p) => ({ prize: p.prizeRank, board: p.leaderboardRank, id: p.crmContactId }))).toEqual([
-      { prize: 1, board: 2, id: playerB },
-      { prize: 2, board: 3, id: playerC },
-      { prize: 3, board: 4, id: playerD }
+      { prize: 1, board: 1, id: playerA },
+      { prize: 2, board: 2, id: playerB },
+      { prize: 3, board: 3, id: playerC }
     ]);
   });
 
-  it("blocks finalize while a ahead-of-slot candidate is PENDING_REVIEW", async () => {
+  it("finalizes with a legacy pending candidate", async () => {
     const { service, store } = createService();
     const now = chicagoWallTimeToUtc("2024-01-10T12:00:00");
     await enable(service, now);
@@ -859,6 +859,7 @@ describe("Phase 1.1 frozen ranking vs prize eligibility", () => {
       now: boundary
     });
 
+    store.eligibilityCandidates.find((candidate) => candidate.crmContactId === playerA)!.membershipStatus = "PENDING_REVIEW";
     await expect(
       service.finalizeCompetition({
         workspaceId,
@@ -868,8 +869,8 @@ describe("Phase 1.1 frozen ranking vs prize eligibility", () => {
         idempotencyKey: "fin-pending",
         now: boundary
       })
-    ).rejects.toMatchObject({ code: "PENDING_REVIEW_BLOCKS_FINALIZE" });
-    expect(service.getPayouts(frozen.id)).toHaveLength(0);
+    ).resolves.toMatchObject({ status: "FINALIZED" });
+    expect(service.getPayouts(frozen.id)).toHaveLength(2);
   });
 
   it("locks eligibility after finalize and still lets NOT_ELIGIBLE players earn/rank", async () => {

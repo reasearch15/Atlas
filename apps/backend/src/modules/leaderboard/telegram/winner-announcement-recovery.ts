@@ -54,9 +54,6 @@ export class WinnerAnnouncementRecoveryService {
       include: {
         snapshot: { select: { winnersJson: true, winnersLockedAt: true } },
         payouts: { select: { id: true, prizeRank: true, crmContactId: true } },
-        eligibilityCandidates: {
-          select: { crmContactId: true, membershipStatus: true },
-        },
       },
     });
 
@@ -93,14 +90,7 @@ export class WinnerAnnouncementRecoveryService {
         competition.snapshot?.winnersLockedAt != null &&
         winners != null &&
         winners.length === competition.payouts.length &&
-        winners.every((winner) => payoutIds.has(winner.crmContactId)) &&
-        winners.every((winner) =>
-          competition.eligibilityCandidates.some(
-            (candidate) =>
-              candidate.crmContactId === winner.crmContactId &&
-              candidate.membershipStatus === "ELIGIBLE",
-          ),
-        );
+        winners.every((winner) => payoutIds.has(winner.crmContactId));
       const publicArtifact = artifacts.find(
         (a) => a.artifactType === "PUBLIC_RESULTS",
       );

@@ -113,9 +113,6 @@ export interface PersonalFinalResultMessageInput {
   readonly prizePoolCents: number;
 }
 
-const PRIZE_REMINDER =
-  "You must be subscribed to the official leaderboard channel at the eligibility deadline to receive a prize.";
-
 /**
  * Formats the personal /rank bot DM. Never includes pool %.
  */
@@ -134,9 +131,6 @@ export function formatPersonalRankMessage(input: PersonalRankMessageInput): stri
     "",
     `🎁 Current Prize Pool: ${formatPrizePoolDisplay(input.prizePoolCents)}`,
     `⏰ ${ends}`,
-    "",
-    "Prize reminder:",
-    PRIZE_REMINDER
   ].join("\n");
 }
 
@@ -145,11 +139,6 @@ export function formatPersonalRankMessage(input: PersonalRankMessageInput): stri
  * Never tells an ineligible #1 that they "finished #2".
  */
 export function formatPersonalFinalResultMessage(input: PersonalFinalResultMessageInput): string {
-  const notSubscribed =
-    input.membershipStatus === "NOT_ELIGIBLE" &&
-    (input.ineligibilityReason === "NOT_SUBSCRIBED" ||
-      /not.?subscrib/i.test(input.ineligibilityReason ?? ""));
-
   if (input.prizeRank != null && input.payoutCents != null) {
     const lines = [
       "🏆 YOU WON!",
@@ -170,19 +159,7 @@ export function formatPersonalFinalResultMessage(input: PersonalFinalResultMessa
     return lines.join("\n");
   }
 
-  if (notSubscribed) {
-    return [
-      "🏁 FINAL RESULT",
-      "",
-      `You finished #${input.leaderboardRank}.`,
-      "",
-      "However, you were not subscribed to the required leaderboard channel at the eligibility deadline, so you were not eligible for the prize.",
-      "",
-      `Your #${input.leaderboardRank} leaderboard finish remains recorded.`
-    ].join("\n");
-  }
-
-  if (input.membershipStatus === "NOT_ELIGIBLE") {
+  if (input.membershipStatus === "NOT_ELIGIBLE" && !/^not[ _-]?subscribed\b/i.test((input.ineligibilityReason ?? "").trim())) {
     return [
       "🏁 FINAL RESULT",
       "",
@@ -359,5 +336,3 @@ function buildGapLines(input: PersonalRankMessageInput): string[] {
 function formatEndsLine(endsAt: Date, timezone: string): string {
   return `Ends ${formatCompetitionEndDisplay(endsAt, timezone)}`;
 }
-
-export const PERSONAL_RANK_PRIZE_REMINDER = PRIZE_REMINDER;

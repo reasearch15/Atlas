@@ -90,41 +90,13 @@ describe("pending leaderboard finalizations", () => {
     expect(visible[0]).toMatchObject({
       competitionId: frozenId,
       status: "FROZEN",
-      verificationStatus: "FAILED",
-      attemptCount: 12,
-      lastVerificationError: "Membership is still unresolved"
+      bonusDrawStatus: "PENDING"
     });
-    expect(visible[0]?.unresolvedRanks.map((rank) => rank.rank)).toEqual([3]);
     await expect(api.listPendingFinalizations(user(workspaceB))).resolves.toEqual([]);
   });
 
-  it("retries the frozen competition id and rejects another workspace", async () => {
-    const store = {
-      competitions: [
-        {
-          id: frozenId,
-          workspaceId: workspaceA,
-          ownerCoadminUserId: ownerA,
-          sequence: 74,
-          status: "FROZEN",
-          endsAt: new Date("2026-11-18T03:00:00.000Z"),
-          bonusDrawStatus: "PENDING"
-        }
-      ],
-      enqueue: vi.fn(async () => "job-1")
-    };
-    const api = serviceFor(store);
-    await expect(api.enqueueVerifyMembership(user(workspaceA), frozenId)).resolves.toMatchObject({
-      competitionId: frozenId,
-      jobId: "job-1"
-    });
-    expect(store.enqueue).toHaveBeenCalledWith(workspaceA, ownerA, frozenId);
-    await expect(api.enqueueVerifyMembership(user(workspaceB), frozenId)).rejects.toMatchObject({
-      statusCode: 404
-    });
-  });
 
-  it("allows verification retry for a finalized competition whose freeplay draw is pending", async () => {
+  it("lists a finalized competition whose Freeplay draw is pending", async () => {
     const store = {
       competitions: [
         {
@@ -140,7 +112,6 @@ describe("pending leaderboard finalizations", () => {
       enqueue: vi.fn(async () => "job-2")
     };
     const api = serviceFor(store);
-    await expect(api.enqueueVerifyMembership(user(workspaceA), frozenId)).resolves.toMatchObject({ jobId: "job-2" });
     const listed = await api.listPendingFinalizations(user(workspaceA));
     expect(listed.map((row) => row.competitionId)).toEqual([frozenId]);
   });

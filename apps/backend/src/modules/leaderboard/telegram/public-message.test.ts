@@ -5,8 +5,7 @@ import {
   formatPublicLeaderboardCaption,
   formatPublicLeaderboardMessage,
   formatPublicResultsMessage,
-  formatRankAnnouncement,
-  PUBLIC_LEADERBOARD_SUBSCRIPTION_REMINDER
+  formatRankAnnouncement
 } from "./public-message";
 
 const endsAt = new Date("2026-08-18T02:00:00.000Z");
@@ -35,7 +34,7 @@ describe("formatPublicLeaderboardMessage", () => {
     expect(text).toContain("🥉 3. Mike Jones");
     expect(text).toContain("4. Alex Reed");
     expect(text).toContain("10. David Lee");
-    expect(text).toContain(PUBLIC_LEADERBOARD_SUBSCRIPTION_REMINDER);
+    expect(text) .not.toMatch(/must be subscribed/i);
     expect(text).toContain("🔥 Keep climbing.");
     expect(text).toContain("⏰ Ends Monday, Aug 17 at 9:00 PM CDT");
     expect(text).not.toMatch(/\b2%\b/);

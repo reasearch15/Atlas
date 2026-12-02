@@ -63,7 +63,7 @@ import {
   playerMatchesSearchQuery,
   selectPlayerSearchHits
 } from "./player-search";
-import { selectPrizeWinnersFromEligibility } from "./prize-eligibility";
+import { isLeaderboardPrizeEligible, selectPrizeWinnersFromEligibility } from "./prize-eligibility";
 import { withRanks } from "./ranking";
 import { tryAutoBindForActingCoadmin, tryAutoBindForDeterministicOwner } from "./auto-bind";
 import { backfillLeaderboardParticipants } from "./backfill-participants";
@@ -165,11 +165,6 @@ export class LeaderboardApiService {
       projectionHooks: {
         onFrozen: async (info) => {
           await this.outbox?.enqueueRefresh(info.workspaceId, info.ownerCoadminUserId, info.competitionId);
-          await this.outbox?.enqueueVerifyMembership(
-            info.workspaceId,
-            info.ownerCoadminUserId,
-            info.competitionId
-          );
         },
         onCompleted: async (info) => {
           if (!this.outbox) return;
@@ -220,18 +215,6 @@ export class LeaderboardApiService {
         }
       }
 
-      const frozenPending = await this.app.prisma.leaderboardCompetition.findFirst({
-        where: {
-          workspaceId,
-          ownerCoadminUserId,
-          status: "FROZEN",
-          eligibilityCandidates: { some: { membershipStatus: "PENDING_REVIEW" } }
-        },
-        select: { id: true }
-      });
-      if (frozenPending) {
-        await this.outbox.enqueueVerifyMembership(workspaceId, ownerCoadminUserId, frozenPending.id);
-      }
     } catch (error) {
       this.app.log.warn(
         { err: error, workspaceId, ownerCoadminUserId, competitionId },
@@ -1478,20 +1461,18 @@ export class LeaderboardApiService {
       include: { crmContact: { select: { displayName: true } } }
     });
 
-    const selection = selectPrizeWinnersFromEligibility(candidates);
-    const prizeRankByContact = new Map<string, number>();
-    if (selection.ok) {
-      for (const winner of selection.winners) {
-        prizeRankByContact.set(winner.crmContactId, winner.prizeRank);
-      }
-    }
+    const lockedWinners = Array.isArray(snapshot?.winnersJson)
+      ? snapshot.winnersJson as unknown as { crmContactId: string; prizeRank: number }[]
+      : null;
+    const winners = lockedWinners ?? selectPrizeWinnersFromEligibility(candidates);
+    const prizeRankByContact = new Map(winners.map((winner) => [winner.crmContactId, winner.prizeRank]));
 
     const eligibilityCandidates: LeaderboardEligibilityCandidateDto[] = candidates.map((c) => ({
       crmContactId: c.crmContactId,
       displayName: c.crmContact.displayName,
       leaderboardRank: c.leaderboardRank,
       totalPoints: c.totalPoints,
-      membershipStatus: c.membershipStatus,
+      membershipStatus: isLeaderboardPrizeEligible(c) ? "ELIGIBLE" : "NOT_ELIGIBLE",
       ineligibilityReason: c.ineligibilityReason,
       prizeRank: prizeRankByContact.get(c.crmContactId) ?? null,
       verificationSource: c.verificationSource,
@@ -1502,15 +1483,9 @@ export class LeaderboardApiService {
 
     const prizeWinnersPreview = eligibilityCandidates.filter((c) => c.prizeRank != null);
 
-    let canFinalize = competition.status === "FROZEN";
-    let finalizeBlockReason: string | null = null;
-    if (competition.status !== "FROZEN") {
-      canFinalize = false;
-      finalizeBlockReason = `Competition status is ${competition.status}; only FROZEN competitions can be finalized.`;
-    } else if (!selection.ok) {
-      canFinalize = false;
-      finalizeBlockReason = `Pending membership review blocks prize selection for: ${selection.pendingCrmContactIds.join(", ")}`;
-    }
+    const canFinalize = competition.status === "FROZEN";
+    const finalizeBlockReason = canFinalize ? null
+      : `Competition status is ${competition.status}; only FROZEN competitions can be finalized.`;
 
     return {
       competition: adminCompetition,
@@ -1675,30 +1650,6 @@ export class LeaderboardApiService {
     return this.requireTelegramIntegration().disconnect(workspaceId, user.id, user.id, confirm);
   }
 
-  public async enqueueVerifyMembership(user: RequestUser, competitionId: string) {
-    this.assertCoadmin(user);
-    const workspaceId = this.requireWorkspaceId(user);
-    const competition = await this.app.prisma.leaderboardCompetition.findFirst({
-      where: { id: competitionId, workspaceId, ownerCoadminUserId: user.id }
-    });
-    if (!competition) {
-      throw new AppError(404, "COMPETITION_NOT_FOUND", "Competition was not found.");
-    }
-    if (competition.status === "FROZEN") {
-      // Prize verification.
-    } else if (competition.status === "FINALIZED" && competition.bonusDrawStatus === "PENDING") {
-      // Freeplay verification can continue after the prize result is published.
-    } else {
-      throw new AppError(
-        409,
-        "COMPETITION_NOT_AWAITING_VERIFICATION",
-        "Membership verification can be retried for a FROZEN competition or a FINALIZED competition whose freeplay draw is still pending."
-      );
-    }
-    const jobId = await this.requireOutbox().enqueueVerifyMembership(workspaceId, user.id, competitionId);
-    return { queued: true, jobId, competitionId };
-  }
-
   public async listPendingFinalizations(user: RequestUser) {
     this.assertCoadmin(user);
     const workspaceId = this.requireWorkspaceId(user);
@@ -1717,53 +1668,11 @@ export class LeaderboardApiService {
         bonusDrawStatus: true
       }
     });
-    const rows = [];
-    for (const competition of competitions) {
-      const [pending, verifyJob] = await Promise.all([
-        this.app.prisma.giveawayEligibilityCandidate.findMany({
-          where: {
-            competitionId: competition.id,
-            workspaceId,
-            ownerCoadminUserId: user.id,
-            membershipStatus: "PENDING_REVIEW"
-          },
-          orderBy: { leaderboardRank: "asc" },
-          select: {
-            leaderboardRank: true,
-            verificationErrorCode: true,
-            verificationErrorMessage: true
-          }
-        }),
-        this.app.prisma.leaderboardTelegramOutbox.findFirst({
-          where: {
-            workspaceId,
-            ownerCoadminUserId: user.id,
-            competitionId: competition.id,
-            jobType: "VERIFY_MEMBERSHIP"
-          },
-          orderBy: { updatedAt: "desc" },
-          select: { status: true, attemptCount: true, lastErrorCode: true, lastErrorMessage: true }
-        })
-      ]);
-      const lastCandidateError = pending.find((candidate) => candidate.verificationErrorMessage)?.verificationErrorMessage ?? null;
-      rows.push({
-        competitionId: competition.id,
-        sequence: competition.sequence,
-        status: competition.status,
-        endsAt: competition.endsAt.toISOString(),
-        bonusDrawStatus: competition.bonusDrawStatus,
-        unresolvedRanks: pending.map((candidate) => ({
-          rank: candidate.leaderboardRank,
-          errorCode: candidate.verificationErrorCode,
-          errorMessage: candidate.verificationErrorMessage
-        })),
-        verificationStatus: verifyJob?.status ?? "NOT_QUEUED",
-        attemptCount: verifyJob?.attemptCount ?? 0,
-        retryStatus: verifyJob?.status ?? "NOT_QUEUED",
-        lastVerificationError: verifyJob?.lastErrorMessage ?? lastCandidateError
-      });
-    }
-    return rows;
+    return competitions.map(({ id, endsAt, ...competition }) => ({
+      ...competition,
+      competitionId: id,
+      endsAt: endsAt.toISOString()
+    }));
   }
 
   private requireTelegramIntegration(): LeaderboardTelegramIntegrationService {

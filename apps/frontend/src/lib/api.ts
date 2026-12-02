@@ -848,12 +848,6 @@ export const api = {
       { method: "POST", body: JSON.stringify({}) }
     ),
 
-  leaderboardVerifyMembership: (competitionId: string) =>
-    apiRequest<{ readonly queued: boolean; readonly jobId: string; readonly competitionId: string }>(
-      `/api/leaderboard/competitions/${competitionId}/verify-membership`,
-      { method: "POST", body: JSON.stringify({}) }
-    ),
-
   leaderboardFinalize: (
     competitionId: string,
     payload: { readonly idempotencyKey: string; readonly confirm: true }

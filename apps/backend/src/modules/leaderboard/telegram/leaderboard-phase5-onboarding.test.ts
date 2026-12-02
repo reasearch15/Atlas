@@ -688,8 +688,8 @@ describe("Phase 5 personal messaging formats", () => {
     });
     expect(ineligible).toContain("You finished #1.");
     expect(ineligible).not.toContain("900");
-    expect(ineligible).toContain("not subscribed");
-    expect(ineligible).toContain("#1 leaderboard finish remains recorded");
+    expect(ineligible).not.toContain("not subscribed");
+    expect(ineligible).toContain("You did not receive a prize this round.");
     expect(ineligible).not.toContain("YOU WON");
     expect(ineligible).not.toContain("finished #2");
   });

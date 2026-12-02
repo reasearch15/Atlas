@@ -21,7 +21,7 @@ describe("buildGiveInfoMessage", () => {
     expect(text).not.toContain("leading by");
     expect(text).toContain("Current prize pool: $123.45.");
     expect(text).toContain("Competition ends Monday, Aug 17 at 9:00 PM CDT.");
-    expect(text).toMatch(/subscribed to the official leaderboard channel/i);
+    expect(text).not.toMatch(/subscribed to the official leaderboard channel/i);
     expect(text).not.toMatch(/\d+%/);
     expect(text).not.toMatch(/bps/i);
     expect(text).not.toMatch(/\b2%\b|\b3%\b|\b4%\b|\b5%\b/);
@@ -44,7 +44,7 @@ describe("buildGiveInfoMessage", () => {
     expect(text).not.toContain("points");
     expect(text).toContain("Current prize pool: $50.00.");
     expect(text).toContain("Competition ends Monday, Aug 17 at 9:00 PM CDT.");
-    expect(text).toMatch(/subscribed to the official leaderboard channel/i);
+    expect(text).not.toMatch(/subscribed to the official leaderboard channel/i);
   });
 
   it("builds an outside top-10 message with points needed for Top 10", () => {
@@ -62,7 +62,7 @@ describe("buildGiveInfoMessage", () => {
     expect(text).toContain("You're #23.");
     expect(text).not.toContain("points");
     expect(text).toContain("Current prize pool: $9.99.");
-    expect(text).toMatch(/subscribed to the official leaderboard channel/i);
+    expect(text).not.toMatch(/subscribed to the official leaderboard channel/i);
     expect(text).not.toMatch(/\d+%/);
   });
 

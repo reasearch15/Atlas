@@ -6,9 +6,6 @@ import { toPublicLeaderboardDisplayName } from "./public-display-name";
 
 const RULE_LINE = "━━━━━━━━━━━━━━━━━━";
 
-const SUBSCRIPTION_REMINDER =
-  "Winners must be subscribed to this channel at the eligibility deadline.";
-
 export interface PublicLeaderboardRow {
   readonly rank: number;
   readonly displayName: string;
@@ -84,9 +81,6 @@ export function formatPublicLeaderboardMessage(input: PublicLeaderboardMessageIn
     allZero
       ? "🔥 The competition has started — every point matters."
       : "🔥 Keep climbing.\nEvery qualifying deposit, referral, promotion and wheel result can move you up.",
-    "",
-    "📢 Prize eligibility:",
-    SUBSCRIPTION_REMINDER
   ];
 
   if (cta) {
@@ -178,7 +172,6 @@ function medalForRank(rank: number): string {
   return "";
 }
 
-export const PUBLIC_LEADERBOARD_SUBSCRIPTION_REMINDER = SUBSCRIPTION_REMINDER;
 export const PLAY_BUTTON_TEXT = "🔴 PLAY";
 
 /** Concise caption for the premium image board (no prize/top10/links duplication). */

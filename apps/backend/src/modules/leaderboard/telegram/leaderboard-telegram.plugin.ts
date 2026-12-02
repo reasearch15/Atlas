@@ -44,24 +44,12 @@ export const leaderboardTelegramPlugin = fp(async (app) => {
     undefined,
     app.env.ENGAGEMENT_CONTENT_MODE
   );
-  // `processor` and `lifecycleDomain` reference each other: the domain's projection
-  // hooks drive Telegram jobs via the processor, and the processor resumes
-  // finalization via the domain (attemptAutoFinalize) once membership verification
-  // resolves. Both closures only read `processor` at call time (well after both are
-  // constructed below), so the forward reference through this `let` is safe.
   let processor: LeaderboardTelegramProcessor;
   const lifecycleDomain = new PrismaLeaderboardService(app.prisma, {
     durableFinalizationProjection: (tx, info) => outbox.enqueueFinalizationJobsTx(tx, info),
     projectionHooks: {
       onFrozen: async (info) => {
-        const refreshId = await outbox.enqueueRefresh(info.workspaceId, info.ownerCoadminUserId, info.competitionId);
-        await processor.processJob(refreshId);
-        const verifyId = await outbox.enqueueVerifyMembership(
-          info.workspaceId,
-          info.ownerCoadminUserId,
-          info.competitionId
-        );
-        await processor.processJob(verifyId);
+        await outbox.enqueueRefresh(info.workspaceId, info.ownerCoadminUserId, info.competitionId);
       },
       onCompleted: async (info) => {
         const outboxIds = await outbox.wakeFinalizationJobs(info.ownerCoadminUserId, info.competitionId);
@@ -75,7 +63,6 @@ export const leaderboardTelegramPlugin = fp(async (app) => {
     outbox,
     client,
     engagement,
-    domain: lifecycleDomain,
     logger: app.log
   });
   const botUpdateHandler = new LeaderboardBotUpdateHandler({

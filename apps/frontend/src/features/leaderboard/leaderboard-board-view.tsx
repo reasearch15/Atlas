@@ -15,9 +15,6 @@ const FILTERS: readonly { readonly id: LeaderboardStandingFilter; readonly label
   { id: "RECENTLY_CHANGED", label: "Recently changed" }
 ];
 
-const SUBSCRIPTION_BANNER =
-  "To receive a leaderboard prize, winners must be subscribed to the official leaderboard Telegram channel at the eligibility deadline.";
-
 const PAGE_SIZE = 50;
 
 /**
@@ -93,9 +90,6 @@ export function LeaderboardBoardView() {
             ) : null}
           </div>
         </div>
-        <p className="mt-4 rounded-md border bg-muted/40 px-3 py-2 text-xs leading-snug text-muted-foreground">
-          {SUBSCRIPTION_BANNER}
-        </p>
       </section>
 
       <section className="rounded-lg border bg-white p-4 md:p-5">

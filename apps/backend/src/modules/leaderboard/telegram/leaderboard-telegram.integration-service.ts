@@ -55,11 +55,9 @@ export class LeaderboardTelegramIntegrationService {
       where: { ownerCoadminUserId }
     });
     if (!row || row.workspaceId !== workspaceId || row.disconnectedAt) {
-      const warning = await this.disconnectWarning(workspaceId, ownerCoadminUserId);
-      return emptyIntegrationDto(warning);
+      return emptyIntegrationDto(null);
     }
-    const warning = await this.disconnectWarning(workspaceId, ownerCoadminUserId);
-    return toDto(row, warning);
+    return toDto(row, null);
   }
 
   public async connect(
@@ -151,7 +149,7 @@ export class LeaderboardTelegramIntegrationService {
       });
       const withWebhook = await this.maybeRegisterWebhook(updated.id, token);
       if (withWebhook) updated = withWebhook;
-      return toDto(updated, await this.disconnectWarning(workspaceId, ownerCoadminUserId));
+      return toDto(updated, null);
     } catch (error) {
       const message = error instanceof LeaderboardTelegramApiError ? error.description : "getMe failed";
       await this.prisma.leaderboardBotIntegration.update({
@@ -183,7 +181,7 @@ export class LeaderboardTelegramIntegrationService {
       action: "leaderboard.telegram.webhook_registered",
       metadata: { ownerCoadminUserId, integrationId: row.id }
     });
-    return toDto(updated, await this.disconnectWarning(workspaceId, ownerCoadminUserId));
+    return toDto(updated, null);
   }
 
   /**
@@ -255,7 +253,7 @@ export class LeaderboardTelegramIntegrationService {
       metadata: { ownerCoadminUserId, botTelegramUserId: updated.botTelegramUserId }
     });
 
-    return toDto(updated, await this.disconnectWarning(workspaceId, ownerCoadminUserId));
+    return toDto(updated, null);
   }
 
   public async setChannel(
@@ -287,7 +285,7 @@ export class LeaderboardTelegramIntegrationService {
       metadata: { ownerCoadminUserId, channelId: updated.channelId }
     });
 
-    return toDto(updated, await this.disconnectWarning(workspaceId, ownerCoadminUserId));
+    return toDto(updated, null);
   }
 
   public async verifyChannel(
@@ -311,7 +309,7 @@ export class LeaderboardTelegramIntegrationService {
         throw new AppError(
           400,
           "TELEGRAM_BOT_NOT_ADMIN",
-          "Bot must be a channel administrator to post and verify membership."
+          "Bot must be a channel administrator to post."
         );
       }
 
@@ -351,7 +349,7 @@ export class LeaderboardTelegramIntegrationService {
         }
       });
 
-      return toDto(updated, await this.disconnectWarning(workspaceId, ownerCoadminUserId));
+      return toDto(updated, null);
     } catch (error) {
       if (error instanceof AppError) {
         await this.prisma.leaderboardBotIntegration.update({
@@ -412,7 +410,7 @@ export class LeaderboardTelegramIntegrationService {
       metadata: { ownerCoadminUserId, postingEnabled }
     });
 
-    return toDto(updated, await this.disconnectWarning(workspaceId, ownerCoadminUserId));
+    return toDto(updated, null);
   }
 
   /**
@@ -557,7 +555,6 @@ export class LeaderboardTelegramIntegrationService {
       throw new AppError(404, "TELEGRAM_INTEGRATION_NOT_FOUND", "No bot integration is connected.");
     }
 
-    const warning = await this.disconnectWarning(workspaceId, ownerCoadminUserId);
     const cancelledJobs = (await this.outbox?.cancelPendingForOwner(ownerCoadminUserId)) ?? 0;
 
     // Overwrite ciphertext so plaintext token is never recoverable from this row.
@@ -589,7 +586,7 @@ export class LeaderboardTelegramIntegrationService {
         encryptedWebhookSecret: Prisma.DbNull,
         webhookRegisteredAt: null,
         lastInboundAt: null,
-        lastError: warning
+        lastError: null
       }
     });
 
@@ -597,10 +594,10 @@ export class LeaderboardTelegramIntegrationService {
       workspaceId,
       actorId: actorUserId,
       action: "leaderboard.telegram.bot_disconnected",
-      metadata: { ownerCoadminUserId, cancelledJobs, warning }
+      metadata: { ownerCoadminUserId, cancelledJobs }
     });
 
-    return { ...emptyIntegrationDto(warning), cancelledJobs };
+    return { ...emptyIntegrationDto(null), cancelledJobs };
   }
 
   public async setPlayTelegramUsername(
@@ -629,7 +626,7 @@ export class LeaderboardTelegramIntegrationService {
       action: "leaderboard.telegram.play_destination_set",
       metadata: { ownerCoadminUserId, playTelegramUsername: normalized }
     });
-    return toDto(updated, await this.disconnectWarning(workspaceId, ownerCoadminUserId));
+    return toDto(updated, null);
   }
 
   /** Decrypt for processor use only — never expose via HTTP. */
@@ -689,22 +686,7 @@ export class LeaderboardTelegramIntegrationService {
     });
   }
 
-  private async disconnectWarning(
-    workspaceId: string,
-    ownerCoadminUserId: string
-  ): Promise<string | null> {
-    const pending = await this.prisma.giveawayEligibilityCandidate.findFirst({
-      where: {
-        workspaceId,
-        ownerCoadminUserId,
-        membershipStatus: "PENDING_REVIEW",
-        competition: { status: "FROZEN" }
-      },
-      select: { id: true }
-    });
-    if (!pending) return null;
-    return "A frozen competition still has PENDING_REVIEW membership candidates. Disconnecting may force manual review.";
-  }
+
 }
 
 function toDto(

@@ -54,7 +54,6 @@ import {
   leaderboardReverseGuard,
   leaderboardSettingsGuard,
   leaderboardTelegramManageGuard,
-  leaderboardTelegramVerifyGuard,
   leaderboardWheelManageGuard,
   leaderboardWheelSpinGuard
 } from "./leaderboard.permissions";
@@ -480,16 +479,6 @@ export async function leaderboardRoutes(app: FastifyInstance): Promise<void> {
       handle(async () => {
         const body = leaderboardTelegramDisconnectBodySchema.parse(request.body ?? { confirm: true });
         return service.disconnectTelegram(request.user!, body.confirm);
-      })
-  );
-
-  app.post(
-    "/competitions/:competitionId/verify-membership",
-    { preHandler: [leaderboardTelegramVerifyGuard(app)] },
-    async (request) =>
-      handle(async () => {
-        const params = leaderboardCompetitionParamsSchema.parse(request.params);
-        return service.enqueueVerifyMembership(request.user!, params.competitionId);
       })
   );
 

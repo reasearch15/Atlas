@@ -183,15 +183,7 @@ export interface LeaderboardPendingFinalizationDto {
   readonly status: "FROZEN" | "FINALIZED";
   readonly endsAt: string;
   readonly bonusDrawStatus: "PENDING" | "COMPLETE";
-  readonly unresolvedRanks: readonly {
-    readonly rank: number;
-    readonly errorCode: string | null;
-    readonly errorMessage: string | null;
-  }[];
-  readonly verificationStatus: string;
-  readonly attemptCount: number;
-  readonly retryStatus: string;
-  readonly lastVerificationError: string | null;
+
 }
 
 export interface LeaderboardAdminCompetitionDto {

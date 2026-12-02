@@ -327,15 +327,22 @@ function createLifecyclePrisma() {
     };
   }
 
+  let transactionTail = Promise.resolve();
   const prisma = {
     ...createTxClient(),
     $transaction: async <T>(fn: (tx: ReturnType<typeof createTxClient>) => Promise<T>) => {
+      const previous = transactionTail;
+      let release!: () => void;
+      transactionTail = new Promise<void>((resolve) => { release = resolve; });
+      await previous;
       const before = snapshotState();
       try {
         return await fn(createTxClient());
       } catch (error) {
         restoreState(before);
         throw error;
+      } finally {
+        release();
       }
     },
     _state: state
@@ -413,7 +420,7 @@ function resolveTop3(
         membershipStatus: statuses[index] ?? "ELIGIBLE",
         actorUserId: staffActor,
         idempotencyKey: `resolve:${competitionId}:${crmContactId}`,
-        verificationSource: "TELEGRAM_BOT_API",
+        verificationSource: "MANUAL",
         now
       })
     )
@@ -421,7 +428,7 @@ function resolveTop3(
 }
 
 describe("Lifecycle: ACTIVE expiry freezes independently of finalization", () => {
-  it("commits ACTIVE -> FROZEN even though every candidate is PENDING_REVIEW", async () => {
+  it("commits ACTIVE -> FROZEN and stores every frozen candidate", async () => {
     const prisma = createLifecyclePrisma();
     seedEnabledSettings(prisma, ownerA);
     const { competitionId, contactIds } = seedExpiredActiveCompetition(prisma, ownerA, 3);
@@ -434,26 +441,25 @@ describe("Lifecycle: ACTIVE expiry freezes independently of finalization", () =>
 
     const candidates = prisma._state.eligibility.filter((c) => c.competitionId === competitionId);
     expect(candidates).toHaveLength(3);
-    expect(candidates.every((c) => c.membershipStatus === "PENDING_REVIEW")).toBe(true);
+    expect(candidates.every((c) => c.membershipStatus === "ELIGIBLE")).toBe(true);
     expect(candidates.map((c) => c.crmContactId).sort()).toEqual([...contactIds].sort());
   });
 
-  it("does not finalize while every candidate is still PENDING_REVIEW", async () => {
-    // No Telegram verification ever ran. The round stays FROZEN and unpublished.
+  it("finalizes while every legacy membership record is pending", async () => {
     const prisma = createLifecyclePrisma();
     seedEnabledSettings(prisma, ownerA);
     const { competitionId, contactIds } = seedExpiredActiveCompetition(prisma, ownerA, 3);
     const service = new PrismaLeaderboardService(prisma, { audit: { record: async () => undefined } as never });
 
     await service.ensureCurrentCompetition(workspaceId, ownerA, now);
+    for (const candidate of prisma._state.eligibility) candidate.membershipStatus = "PENDING_REVIEW";
     const outcome = await service.attemptAutoFinalize(workspaceId, ownerA, competitionId, now);
 
-    expect(outcome.finalized).toBe(false);
-    expect(outcome.competition.status).toBe("FROZEN");
-    expect(prisma._state.payouts.filter((p) => p.competitionId === competitionId)).toHaveLength(0);
+    expect(outcome.finalized).toBe(true);
+    expect(outcome.competition.status).toBe("FINALIZED");
+    expect(prisma._state.payouts.filter((p) => p.competitionId === competitionId)).toHaveLength(3);
     const candidates = prisma._state.eligibility.filter((c) => c.competitionId === competitionId);
     expect(candidates.map((c) => c.crmContactId).sort()).toEqual([...contactIds].sort());
-    // Preserved, not fabricated: never overwritten to ELIGIBLE or NOT_ELIGIBLE.
     expect(candidates.every((c) => c.membershipStatus === "PENDING_REVIEW")).toBe(true);
   });
 
@@ -480,8 +486,8 @@ describe("Lifecycle: ACTIVE expiry freezes independently of finalization", () =>
   });
 });
 
-describe("Lifecycle: automatic finalization resumes once membership resolves", () => {
-  it("finalizes with correct winners/payouts once Top 3 is resolved", async () => {
+describe("Lifecycle: automatic finalization", () => {
+  it("finalizes with correct winners/payouts from the frozen Top 3", async () => {
     const prisma = createLifecyclePrisma();
     seedEnabledSettings(prisma, ownerA);
     const { competitionId, contactIds } = seedExpiredActiveCompetition(prisma, ownerA, 3);
@@ -550,14 +556,12 @@ describe("Lifecycle: batch isolation across owners", () => {
     prisma._state.throwOnLockCompetitionId.add(blockedId);
 
     const service = new PrismaLeaderboardService(prisma, { audit: { record: async () => undefined } as never });
-    // A single tick: owner A's freeze is force-broken. Owner B freezes, but stays
-    // FROZEN because membership was never resolved.
     const actioned = await service.completeExpiredCompetitions(now, 50);
 
     const blocked = prisma._state.competitions.find((c) => c.id === blockedId)!;
     const healthy = prisma._state.competitions.find((c) => c.id === healthyId)!;
     expect(blocked.status).toBe("ACTIVE"); // rolled back, unchanged
-    expect(healthy.status).toBe("FROZEN");
+    expect(healthy.status).toBe("FINALIZED");
     expect(actioned).toBeGreaterThanOrEqual(1);
   });
 
@@ -577,54 +581,44 @@ describe("Lifecycle: batch isolation across owners", () => {
     const blocked = prisma._state.competitions.find((c) => c.id === blockedId)!;
     const healthy = prisma._state.competitions.find((c) => c.id === healthyId)!;
     expect(blocked.status).toBe("ACTIVE");
-    expect(healthy.status).toBe("FROZEN");
-    expect(prisma._state.payouts.filter((p) => p.competitionId === healthyId)).toHaveLength(0);
+    expect(healthy.status).toBe("FINALIZED");
+    expect(prisma._state.payouts.filter((p) => p.competitionId === healthyId)).toHaveLength(2);
   });
 });
 
-describe("Lifecycle: end-to-end regression (standings -> expiry -> freeze -> verify -> finalize)", () => {
-  it("reproduces the production sequence and reaches FINALIZED without any manual intervention", async () => {
-    const prisma = createLifecyclePrisma();
-    seedEnabledSettings(prisma, ownerA);
-    const { competitionId, contactIds } = seedExpiredActiveCompetition(prisma, ownerA, 3);
-
-    let service!: PrismaLeaderboardService;
-    let verifyCalls = 0;
-    let autoFinalizeCalls = 0;
-    service = new PrismaLeaderboardService(prisma, {
-      audit: { record: async () => undefined } as never,
-      projectionHooks: {
-        // Mirrors leaderboard-telegram.plugin.ts's onFrozen: enqueue + run membership
-        // verification, then resume finalization.
-        onFrozen: async (info) => {
-          verifyCalls += 1;
-          await resolveTop3(service, info.competitionId, info.ownerCoadminUserId, contactIds, [
-            "ELIGIBLE",
-            "NOT_ELIGIBLE",
-            "ELIGIBLE"
-          ]);
-          autoFinalizeCalls += 1;
-          await service.attemptAutoFinalize(info.workspaceId, info.ownerCoadminUserId, info.competitionId, now);
+describe("Lifecycle recovery of the production membership failure", () => {
+  it.each(["Bad Request: member not found", "Bad Request: PARTICIPANT_ID_INVALID"])(
+    "finalizes and settles Freeplay with a legacy %s response and no Telegram service",
+    async (verificationErrorMessage) => {
+      const prisma = createLifecyclePrisma();
+      seedEnabledSettings(prisma, ownerA);
+      const { competitionId } = seedExpiredActiveCompetition(prisma, ownerA, 6);
+      const service = new PrismaLeaderboardService(prisma, {
+        audit: { record: async () => undefined } as never,
+        bonusRandomIndex: () => 0
+      });
+      await service.ensureCurrentCompetition(workspaceId, ownerA, now);
+      for (const candidate of prisma._state.eligibility) {
+        if (candidate.leaderboardRank === 2) {
+          Object.assign(candidate, { membershipStatus: "NOT_ELIGIBLE", ineligibilityReason: "NOT_SUBSCRIBED" });
+        }
+        if (candidate.leaderboardRank === 3 || candidate.leaderboardRank === 4) {
+          Object.assign(candidate, { membershipStatus: "PENDING_REVIEW", verificationErrorMessage });
         }
       }
-    });
 
-    // Simulates the production lifecycle sweep (completeExpiredCompetitions ->
-    // ensureCurrentCompetition), invoked once, exactly as the 60s maintenance timer does.
-    await service.completeExpiredCompetitions(now, 50);
-
-    expect(verifyCalls).toBe(1);
-    expect(autoFinalizeCalls).toBe(1);
-    const competition = prisma._state.competitions.find((c) => c.id === competitionId)!;
-    expect(competition.status).toBe("FINALIZED");
-    const payouts = prisma._state.payouts.filter((p) => p.competitionId === competitionId);
-    expect(payouts).toHaveLength(2);
-    expect(payouts.map((p) => p.crmContactId).sort()).toEqual([contactIds[0], contactIds[2]].sort());
-  });
+      await Promise.all([service.completeExpiredCompetitions(now), service.completeExpiredCompetitions(now)]);
+      const competition = prisma._state.competitions.find((row) => row.id === competitionId);
+      expect(competition).toMatchObject({ status: "FINALIZED", bonusDrawStatus: "COMPLETE" });
+      expect(prisma._state.payouts.map((row) => row.leaderboardRank)).toEqual([1, 2, 3]);
+      expect(prisma._state.bonusAwards).toHaveLength(1);
+      expect(prisma._state.bonusAwards[0]).toMatchObject({ leaderboardRank: 4 });
+    }
+  );
 });
 
-describe("Lifecycle: public result publication is triggered by the bounded finalize path", () => {
-  it("durableFinalizationProjection (POST_PUBLIC_RESULTS / PUBLISH_FINAL_LEADERBOARD source) and onCompleted both fire exactly once when the bounded path finalizes", async () => {
+describe("Lifecycle: public result publication is triggered by automatic finalization", () => {
+  it("durableFinalizationProjection (POST_PUBLIC_RESULTS / PUBLISH_FINAL_LEADERBOARD source) and onCompleted both fire exactly once when automatic finalization commits", async () => {
     // durableFinalizationProjection is the same hook production wires to
     // outbox.enqueueFinalizationJobsTx (POST_PUBLIC_RESULTS + PUBLISH_FINAL_LEADERBOARD,
     // see leaderboard-telegram.plugin.ts), and onCompleted is the same hook wired to
@@ -677,18 +671,6 @@ describe("Lifecycle: next competition is never blocked by the previous one's fin
     expect(others).toHaveLength(1);
     expect(others[0]?.status).toBe("ACTIVE"); // next competition already running
 
-    // Unresolved membership must not finalize the previous round, and must not
-    // touch the next (already-ACTIVE) competition.
-    const blocked = await service.attemptAutoFinalize(workspaceId, ownerA, previousId, now);
-    expect(blocked.finalized).toBe(false);
-    const stillActiveEarly = prisma._state.competitions.find((c) => c.id === others[0]?.id)!;
-    expect(stillActiveEarly.status).toBe("ACTIVE");
-
-    const contactIds = prisma._state.eligibility
-      .filter((row) => row.competitionId === previousId)
-      .sort((a, b) => a.leaderboardRank - b.leaderboardRank)
-      .map((row) => row.crmContactId);
-    await resolveTop3(service, previousId, ownerA, contactIds, ["ELIGIBLE", "ELIGIBLE", "ELIGIBLE"]);
     const outcome = await service.attemptAutoFinalize(workspaceId, ownerA, previousId, now);
     expect(outcome.finalized).toBe(true);
     const stillActive = prisma._state.competitions.find((c) => c.id === others[0]?.id)!;
@@ -701,120 +683,46 @@ describe("Lifecycle: restart/recovery", () => {
     const prisma = createLifecyclePrisma();
     seedEnabledSettings(prisma, ownerA);
     const { competitionId } = seedExpiredActiveCompetition(prisma, ownerA, 3);
-    // No projectionHooks at all — simulates the process crashing/restarting between
-    // the freeze commit and any VERIFY_MEMBERSHIP job ever running.
+    // Simulate a restart after the freeze commit.
     const service = new PrismaLeaderboardService(prisma, { audit: { record: async () => undefined } as never });
 
     await service.ensureCurrentCompetition(workspaceId, ownerA, now); // "before restart": freezes only
     expect(prisma._state.competitions.find((c) => c.id === competitionId)!.status).toBe("FROZEN");
 
-    // "After restart": a fresh service instance must not publish an unresolved round.
+    // A fresh instance resumes the frozen competition.
     const restarted = new PrismaLeaderboardService(prisma, { audit: { record: async () => undefined } as never });
     await restarted.completeExpiredCompetitions(now, 50);
     await restarted.completeExpiredCompetitions(now, 50);
 
     const finalCompetition = prisma._state.competitions.find((c) => c.id === competitionId)!;
-    expect(finalCompetition.status).toBe("FROZEN");
+    expect(finalCompetition.status).toBe("FINALIZED");
     const payouts = prisma._state.payouts.filter((p) => p.competitionId === competitionId);
-    expect(payouts).toHaveLength(0);
+    expect(payouts).toHaveLength(3);
   });
 });
 
-describe("Lifecycle: freeplay draw is independent of prize finalization", () => {
-  it("finalizes three winners while ranks 4-10 stay pending, then draws once", async () => {
+describe("Lifecycle: recovery of an older pending Freeplay draw", () => {
+  it("settles a pending draw once without recreating the existing cash prizes", async () => {
     const prisma = createLifecyclePrisma();
     seedEnabledSettings(prisma, ownerA);
-    const { competitionId, contactIds } = seedExpiredActiveCompetition(prisma, ownerA, 6);
-    const published: string[] = [];
+    const { competitionId } = seedExpiredActiveCompetition(prisma, ownerA, 6);
     const service = new PrismaLeaderboardService(prisma, {
       audit: { record: async () => undefined } as never,
-      projectionHooks: {
-        onCompleted: async (info) => {
-          published.push(info.competitionId);
-        }
-      }
+      bonusRandomIndex: () => 0
     });
     await service.ensureCurrentCompetition(workspaceId, ownerA, now);
-    await Promise.all(
-      contactIds.slice(0, 3).map((crmContactId) =>
-        service.setMembershipEligibility({
-          workspaceId,
-          ownerCoadminUserId: ownerA,
-          competitionId,
-          crmContactId,
-          membershipStatus: "ELIGIBLE",
-          actorUserId: staffActor,
-          idempotencyKey: `prize:${crmContactId}`,
-          verificationSource: "TELEGRAM_BOT_API",
-          now
-        })
-      )
-    );
+    await service.attemptAutoFinalize(workspaceId, ownerA, competitionId, now);
 
-    const outcome = await service.attemptAutoFinalize(workspaceId, ownerA, competitionId, now);
-    expect(outcome.finalized).toBe(true);
-    expect(prisma._state.payouts.filter((row) => row.competitionId === competitionId)).toHaveLength(3);
-    expect(prisma._state.bonusAwards).toHaveLength(0);
-    expect(prisma._state.competitions.find((row) => row.id === competitionId)?.bonusDrawStatus).toBe("PENDING");
-    expect(published).toEqual([competitionId]);
-
-    const blocked = await service.attemptCompleteFreeplayDraw(workspaceId, ownerA, competitionId, now);
-    expect(blocked.pending).toBe(true);
-    expect(prisma._state.bonusAwards).toHaveLength(0);
-    expect(published).toEqual([competitionId]);
-
-    await service.setMembershipEligibility({
-      workspaceId,
-      ownerCoadminUserId: ownerA,
-      competitionId,
-      crmContactId: contactIds[3]!,
-      membershipStatus: "NOT_ELIGIBLE",
-      actorUserId: staffActor,
-      idempotencyKey: `freeplay:${contactIds[3]}`,
-      verificationSource: "TELEGRAM_BOT_API",
-      now
-    });
-    await service.setMembershipEligibility({
-      workspaceId,
-      ownerCoadminUserId: ownerA,
-      competitionId,
-      crmContactId: contactIds[4]!,
-      membershipStatus: "ELIGIBLE",
-      actorUserId: staffActor,
-      idempotencyKey: `freeplay:${contactIds[4]}`,
-      verificationSource: "TELEGRAM_BOT_API",
-      now
-    });
-    await service.setMembershipEligibility({
-      workspaceId,
-      ownerCoadminUserId: ownerA,
-      competitionId,
-      crmContactId: contactIds[5]!,
-      membershipStatus: "ELIGIBLE",
-      actorUserId: staffActor,
-      idempotencyKey: `freeplay:${contactIds[5]}`,
-      verificationSource: "TELEGRAM_BOT_API",
-      now
-    });
-
-    const restarted = new PrismaLeaderboardService(prisma, {
-      audit: { record: async () => undefined } as never,
-      projectionHooks: {
-        onCompleted: async (info) => {
-          published.push(info.competitionId);
-        }
-      }
-    });
-    const drawn = await restarted.attemptCompleteFreeplayDraw(workspaceId, ownerA, competitionId, now);
-    const repeated = await restarted.attemptCompleteFreeplayDraw(workspaceId, ownerA, competitionId, now);
-    await restarted.completePendingFreeplayDraws(now, 50);
-    expect(drawn.completed).toBe(true);
-    expect(repeated.completed).toBe(false);
+    const competition = prisma._state.competitions.find((row) => row.id === competitionId)!;
+    competition.bonusDrawStatus = "PENDING";
+    prisma._state.bonusAwards.length = 0;
+    const cashPrizes = [...prisma._state.payouts];
+    const results = [
+      await service.attemptCompleteFreeplayDraw(workspaceId, ownerA, competitionId, now),
+      await service.attemptCompleteFreeplayDraw(workspaceId, ownerA, competitionId, now)
+    ];
+    expect(results.map((result) => result.completed)).toEqual([true, false]);
+    expect(prisma._state.payouts).toEqual(cashPrizes);
     expect(prisma._state.bonusAwards).toHaveLength(1);
-    expect(prisma._state.freeplayClaims).toHaveLength(1);
-    expect(prisma._state.bonusAwards[0]?.rewardAmountCents).toBe(1500);
-    expect(prisma._state.payouts.filter((row) => row.competitionId === competitionId)).toHaveLength(3);
-    expect(published).toEqual([competitionId]);
-    expect(prisma._state.competitions.find((row) => row.id === competitionId)?.status).toBe("FINALIZED");
   });
 });

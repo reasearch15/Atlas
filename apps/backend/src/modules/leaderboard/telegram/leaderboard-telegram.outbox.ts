@@ -154,21 +154,6 @@ export class LeaderboardTelegramOutboxService {
     });
   }
 
-  public async enqueueVerifyMembership(
-    workspaceId: string,
-    ownerCoadminUserId: string,
-    competitionId: string
-  ): Promise<string> {
-    return this.upsertJob({
-      workspaceId,
-      ownerCoadminUserId,
-      competitionId,
-      jobType: "VERIFY_MEMBERSHIP",
-      idempotencyKey: `lb:verify:${ownerCoadminUserId}:${competitionId}`,
-      payloadJson: { competitionId }
-    });
-  }
-
   public async enqueuePostResults(
     workspaceId: string,
     ownerCoadminUserId: string,

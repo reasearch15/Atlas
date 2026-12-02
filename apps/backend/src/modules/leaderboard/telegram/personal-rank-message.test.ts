@@ -172,7 +172,7 @@ describe("buildWheelSpinInlineKeyboard", () => {
 });
 
 describe("formatPersonalFinalResultMessage", () => {
-  it("preserves leaderboard #1 for ineligible NOT_SUBSCRIBED player", () => {
+  it("preserves the frozen rank without repeating the former subscription rule", () => {
     const text = formatPersonalFinalResultMessage({
       leaderboardRank: 1,
       totalPoints: 900,
@@ -184,8 +184,8 @@ describe("formatPersonalFinalResultMessage", () => {
     });
     expect(text).toContain("You finished #1.");
     expect(text).not.toContain("900");
-    expect(text).toContain("not subscribed");
-    expect(text).toContain("#1 leaderboard finish remains recorded");
+    expect(text).not.toContain("not subscribed");
+    expect(text).toContain("You did not receive a prize this round.");
     expect(text).not.toContain("finished #2");
     expect(text).not.toContain("YOU WON");
   });

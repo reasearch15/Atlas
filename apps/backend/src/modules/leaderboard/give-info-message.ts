@@ -16,9 +16,6 @@ export interface GiveInfoMessageInput {
   readonly timezone?: string;
 }
 
-const SUBSCRIPTION_REMINDER =
-  "Reminder: prize winners must be subscribed to the official leaderboard channel at the eligibility deadline.";
-
 /**
  * Builds the player-facing Give Info Telegram message from authoritative standing gaps.
  * Never mentions pool contribution rates or subscription status.
@@ -34,7 +31,6 @@ export function buildGiveInfoMessage(input: GiveInfoMessageInput): string {
     status,
     `Current prize pool: ${pool}.`,
     `Competition ends ${ends}.`,
-    SUBSCRIPTION_REMINDER
   ].join(" ");
 }
 

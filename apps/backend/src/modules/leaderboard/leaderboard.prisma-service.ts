@@ -37,11 +37,9 @@ import {
   participantTransferUnsupported,
   payoutAlreadySettled,
   payoutNotFound,
-  pendingReviewBlocksFinalize,
   referralAlreadyExists,
   referralNotFound,
   selfReferralForbidden,
-  telegramEligibilityOverrideRequired
 } from "./leaderboard.errors";
 import { milestonesToAward, milestonesToReverse } from "./milestones";
 import { assertAllowedPoolRate, depositPointsFromCumulativeCents, poolContributionCents, splitPrizePool } from "./points-math";
@@ -347,9 +345,7 @@ export class PrismaLeaderboardService {
    * owner/competition can never starve the rest of the batch:
    *   1. Freeze any ACTIVE competitions past their window (never attempts winner
    *      selection here — see ensureCurrentCompetitionTx).
-   *   2. Re-scan FROZEN competitions and retry automatic finalization. This is the
-   *      recovery path for finalization that does not depend on the onFrozen /
-   *      VERIFY_MEMBERSHIP event callback ever firing or completing.
+   *   2. Re-scan FROZEN competitions and retry automatic finalization after interruptions.
    */
   public async completeExpiredCompetitions(now = new Date(), limit = 50): Promise<number> {
     let actioned = 0;
@@ -434,7 +430,7 @@ export class PrismaLeaderboardService {
   }
 
   /**
-   * Completes the rank 4–10 freeplay draw when every candidate in that range is conclusive.
+   * Completes an outstanding rank 4–10 Freeplay draw.
    * Safe after FINALIZED. Does not write prize payouts or public result jobs.
    */
   public async attemptCompleteFreeplayDraw(
@@ -451,8 +447,8 @@ export class PrismaLeaderboardService {
       if (competition.status !== "FROZEN" && competition.status !== "FINALIZED") {
         return { completed: false, pending: false };
       }
-      const bonus = await this.settleLeaderboardBonusDrawTx(tx, competition, now);
-      return { completed: !bonus.pending, pending: bonus.pending };
+      await this.settleLeaderboardBonusDrawTx(tx, competition, now);
+      return { completed: true, pending: false };
     });
   }
 
@@ -1024,9 +1020,6 @@ export class PrismaLeaderboardService {
       const snapshot = await tx.competitionSnapshot.findUnique({ where: { competitionId: competition.id } });
       if (!snapshot) throw eventNotFound();
 
-      // Manual, human-confirmed finalize stays strict: PENDING_REVIEW still blocks
-      // (force omitted/false), so an admin sees the real PENDING_REVIEW_BLOCKS_FINALIZE
-      // error and can resolve eligibility first if they want a fully-verified result.
       const { winnersPayload } = await this.buildAutomaticWinnersPayloadTx(tx, competition.id, snapshot.prizePoolCents);
       await this.settleLeaderboardBonusDrawTx(tx, competition, now);
 
@@ -1093,9 +1086,7 @@ export class PrismaLeaderboardService {
   /**
    * @deprecated Unused by any caller today. Freeze (if needed) and the finalize
    * attempt are still kept as two logically separate steps: attemptAutoFinalizeTx
-   * never performs the freeze, and swallows PENDING_REVIEW_BLOCKS_FINALIZE rather
-   * than throwing, so a still-pending competition here comes back FROZEN, not
-   * rolled back to ACTIVE.
+   * never performs the freeze.
    */
   public async completeCompetition(input: {
     readonly workspaceId: string;
@@ -1167,22 +1158,7 @@ export class PrismaLeaderboardService {
         if (!freeplayStillOpen) throw eligibilityLocked();
       }
 
-      const isBotApiTerminal =
-        candidate.verificationSource === "TELEGRAM_BOT_API" &&
-        (candidate.membershipStatus === "ELIGIBLE" || candidate.membershipStatus === "NOT_ELIGIBLE");
       const source = input.verificationSource ?? "MANUAL";
-      if (
-        isBotApiTerminal &&
-        source === "MANUAL" &&
-        !input.allowTelegramOverwrite &&
-        input.explicitOverride !== true
-      ) {
-        throw telegramEligibilityOverrideRequired();
-      }
-      if (isBotApiTerminal && source === "MANUAL" && input.explicitOverride === true && !input.reason?.trim()) {
-        throw missingReason();
-      }
-
       const ineligibilityReason =
         input.membershipStatus === "NOT_ELIGIBLE" ? (input.ineligibilityReason ?? null) : null;
 
@@ -1736,7 +1712,7 @@ export class PrismaLeaderboardService {
           crmContactId: standing.crmContactId,
           leaderboardRank: index + 1,
           totalPoints: standing.totalPoints,
-          membershipStatus: "PENDING_REVIEW"
+          membershipStatus: "ELIGIBLE"
         }
       });
     }
@@ -1766,12 +1742,6 @@ export class PrismaLeaderboardService {
    * ACTIVE → FROZEN transition itself (see freezeCompetitionTx / ensureCurrentCompetitionTx),
    * so this always runs in a transaction that is completely separate from freezing —
    * winner selection is never attempted in the same transaction as the freeze.
-   *
-   * Prize selection is strict. A PENDING_REVIEW candidate who could still take a
-   * prize slot blocks finalization. The competition stays FROZEN, no payout rows
-   * are written, and no public result jobs are enqueued. Confirmed NOT_ELIGIBLE
-   * players are skipped. Fewer than three winners is allowed only when nobody
-   * unresolved remains who could fill a slot.
    */
   private async attemptAutoFinalizeTx(
     tx: Tx,
@@ -1791,15 +1761,8 @@ export class PrismaLeaderboardService {
     const snapshot = await tx.competitionSnapshot.findUnique({ where: { competitionId } });
     if (!snapshot) throw eventNotFound();
 
-    let winnersPayload: Awaited<ReturnType<PrismaLeaderboardService["buildAutomaticWinnersPayloadTx"]>>["winnersPayload"];
-    try {
-      const built = await this.buildAutomaticWinnersPayloadTx(tx, competitionId, snapshot.prizePoolCents);
-      winnersPayload = built.winnersPayload;
-    } catch (error) {
-      if (!(error instanceof LeaderboardError) || error.code !== "PENDING_REVIEW_BLOCKS_FINALIZE") throw error;
-      return { competition, finalized: false };
-    }
-    const bonus = await this.settleLeaderboardBonusDrawTx(tx, competition, now);
+    const { winnersPayload } = await this.buildAutomaticWinnersPayloadTx(tx, competitionId, snapshot.prizePoolCents);
+    await this.settleLeaderboardBonusDrawTx(tx, competition, now);
 
     if (!snapshot.winnersJson) {
       await tx.competitionSnapshot.update({
@@ -1851,33 +1814,14 @@ export class PrismaLeaderboardService {
       metadata: {
         competitionId,
         ownerCoadminUserId,
-        winners: winnersPayload,
-        skippedPendingReviewForPrize: [],
-        bonusDrawPending: bonus.pending
+        winners: winnersPayload
       }
     });
     const finalCompetition = await tx.leaderboardCompetition.findUniqueOrThrow({ where: { id: competitionId } });
     return { competition: finalCompetition, finalized: true };
   }
 
-  /**
-   * Public, standalone retry of FROZEN → FINALIZED. Always its own transaction — never
-   * combined with freezing. Refuses to finalize while a higher-ranked candidate is
-   * still PENDING_REVIEW. Safe/idempotent to call repeatedly and concurrently:
-   * - No-op (finalized: false) for anything not currently FROZEN (including already
-   *   FINALIZED, matching the conditional `updateMany` guard below).
-   * - `winnersJson`/payouts are only written once (`snapshot.winnersJson` /
-   *   `giveawayPayout.upsert` guards), and the FINALIZED transition itself is a
-   *   conditional `updateMany` on `status: "FROZEN"`, so re-entrant calls never
-   *   duplicate payouts or finalization projections.
-   *
-   * Called from: the periodic FROZEN re-scan (completeExpiredCompetitions) and the
-   * VERIFY_MEMBERSHIP job after membership is conclusive. An unresolved prize
-   * candidate leaves the competition FROZEN; the next competition can already be
-   * ACTIVE. Recovery is a later verification retry, or an administrator membership
-   * decision, then another attemptAutoFinalize. This method never publishes a
-   * short winner list to get out of FROZEN.
-   */
+  /** Finalizes a frozen competition in its own transaction under the competition lock. */
   public async attemptAutoFinalize(
     workspaceId: string,
     ownerCoadminUserId: string,
@@ -1906,8 +1850,7 @@ export class PrismaLeaderboardService {
   private async buildAutomaticWinnersPayloadTx(
     tx: Tx,
     competitionId: string,
-    prizePoolCents: number,
-    options?: { readonly force?: boolean }
+    prizePoolCents: number
   ): Promise<{
     winnersPayload: Array<{
       prizeRank: 1 | 2 | 3;
@@ -1916,25 +1859,16 @@ export class PrismaLeaderboardService {
       totalPoints: number;
       payoutCents: number;
     }>;
-    skippedPendingReviewCrmContactIds: readonly string[];
   }> {
     const candidates = await tx.giveawayEligibilityCandidate.findMany({
       where: { competitionId },
       orderBy: { leaderboardRank: "asc" }
     });
-    const selection = selectPrizeWinnersFromEligibility(candidates, {
-      skipUnresolved: false
-    });
-    void options;
-    if (!selection.ok) {
-      throw pendingReviewBlocksFinalize(selection.pendingCrmContactIds);
-    }
-    const winnerCount = selection.winners.length as 0 | 1 | 2 | 3;
-    if (winnerCount === 0) {
-      return { winnersPayload: [], skippedPendingReviewCrmContactIds: selection.skippedPendingReviewCrmContactIds };
-    }
+    const winners = selectPrizeWinnersFromEligibility(candidates);
+    const winnerCount = winners.length as 0 | 1 | 2 | 3;
+    if (winnerCount === 0) return { winnersPayload: [] };
     const splits = splitPrizePool(prizePoolCents, winnerCount);
-    const winnersPayload = selection.winners.map((winner) => {
+    const winnersPayload = winners.map((winner) => {
       const split = splits.find((s) => s.rank === winner.prizeRank)!;
       return {
         prizeRank: winner.prizeRank,
@@ -1944,69 +1878,38 @@ export class PrismaLeaderboardService {
         payoutCents: split.payoutCents
       };
     });
-    return { winnersPayload, skippedPendingReviewCrmContactIds: selection.skippedPendingReviewCrmContactIds };
+    return { winnersPayload };
   }
 
-  /**
-   * Draws ranks 4–10 only when that range is conclusive. Pending players leave the draw
-   * PENDING on the competition and do not block prize finalization. An empty conclusive
-   * range is COMPLETE with no award.
-   */
+  /** Settles a single Freeplay draw from the frozen ranks 4–10. */
   private async settleLeaderboardBonusDrawTx(
     tx: Tx,
     competition: { id: string; workspaceId: string; ownerCoadminUserId: string },
     now: Date
-  ): Promise<{ award: { id: string } | null; pending: boolean }> {
-    const existing = await tx.leaderboardBonusAward.findUnique({ where: { competitionId: competition.id } });
-    if (existing) {
-      await tx.leaderboardCompetition.update({
-        where: { id: competition.id },
-        data: { bonusDrawStatus: "COMPLETE" }
-      });
-      return { award: existing, pending: false };
-    }
-    const candidates = await tx.giveawayEligibilityCandidate.findMany({
-      where: { competitionId: competition.id, leaderboardRank: { gte: 4, lte: 10 } },
-      orderBy: { leaderboardRank: "asc" }
-    });
-    const pool = resolveLeaderboardBonusPool(candidates);
-    if (!pool.ok) {
-      await tx.leaderboardCompetition.update({
-        where: { id: competition.id },
-        data: { bonusDrawStatus: "PENDING" }
-      });
-      return { award: null, pending: true };
-    }
-    const drawn = await this.ensureLeaderboardBonusAwardTx(tx, competition, now);
+  ): Promise<void> {
+    await this.ensureLeaderboardBonusAwardTx(tx, competition, now);
     await tx.leaderboardCompetition.update({
       where: { id: competition.id },
       data: { bonusDrawStatus: "COMPLETE" }
     });
-    return { award: drawn.award, pending: false };
   }
 
   private async ensureLeaderboardBonusAwardTx(
     tx: Tx,
     competition: { id: string; workspaceId: string; ownerCoadminUserId: string },
-    now: Date,
-    options?: { readonly force?: boolean }
+    now: Date
   ) {
     const existing = await tx.leaderboardBonusAward.findUnique({ where: { competitionId: competition.id } });
-    if (existing) return { award: existing, skippedPendingReviewCrmContactIds: [] as readonly string[] };
+    if (existing) return { award: existing };
 
     const candidates = await tx.giveawayEligibilityCandidate.findMany({
       where: { competitionId: competition.id, leaderboardRank: { gte: 4, lte: 10 } },
       orderBy: { leaderboardRank: "asc" }
     });
-    const force = options?.force === true;
-    const pool = resolveLeaderboardBonusPool(candidates, { skipUnresolved: force });
-    if (!pool.ok) throw pendingReviewBlocksFinalize(pool.pendingCrmContactIds);
-    const skippedPendingReviewCrmContactIds: readonly string[] = force
-      ? candidates.filter((c) => c.membershipStatus === "PENDING_REVIEW").map((c) => c.crmContactId)
-      : [];
-    if (pool.candidates.length === 0) return { award: null, skippedPendingReviewCrmContactIds };
+    const pool = resolveLeaderboardBonusPool(candidates);
+    if (pool.length === 0) return { award: null };
 
-    const selected = pool.candidates[this.bonusRandomIndex(pool.candidates.length)]!;
+    const selected = pool[this.bonusRandomIndex(pool.length)]!;
     const claim = await tx.freeplayClaim.upsert({
       where: { idempotencyKey: leaderboardRandomFreeplayIdempotencyKey(competition.id) },
       create: {
@@ -2032,7 +1935,7 @@ export class PrismaLeaderboardService {
         selectedAt: now
       }
     });
-    return { award, skippedPendingReviewCrmContactIds };
+    return { award };
   }
 
   private async syncReferralMilestonesTx(

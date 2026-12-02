@@ -4,7 +4,6 @@ import {
   type EncryptedSecret
 } from "@atlas/shared/session-encryption";
 import { AuditService } from "../../audit/audit.service";
-import { PrismaLeaderboardService } from "../leaderboard.prisma-service";
 import {
   EngagementService,
   chicagoDateFromOutboxPayload,
@@ -18,14 +17,13 @@ import {
   LeaderboardTelegramApiError,
   type LeaderboardTelegramClient
 } from "./leaderboard-telegram.client";
-import { mapTelegramChatMemberStatus } from "./membership-status";
-import { planMembershipVerification } from "./membership-verify-plan";
 import type { LeaderboardTelegramOutboxService } from "./leaderboard-telegram.outbox";
 import {
   CLAIMABLE_OUTBOX_STATUSES,
   clearRefreshDirty,
   isRefreshPayloadDirty
 } from "./leaderboard-telegram.outbox";
+import { isLeaderboardPrizeEligible } from "../prize-eligibility";
 import { withRanks } from "../ranking";
 import {
   formatCurrentStateRankAnnouncement,
@@ -47,8 +45,6 @@ import {
   decidePlayerNotification
 } from "./player-notification-policy";
 
-const MAX_VERIFY_CANDIDATES = 20;
-const VERIFY_CONCURRENCY = 3;
 const MAX_ATTEMPTS = 12;
 
 const RANK_SENSITIVE_PLAYER_DM_KINDS = new Set([
@@ -65,7 +61,6 @@ export interface LeaderboardTelegramProcessorDeps {
   readonly encryptionKey: string;
   readonly outbox: LeaderboardTelegramOutboxService;
   readonly client?: LeaderboardTelegramClient;
-  readonly domain?: PrismaLeaderboardService;
   readonly engagement?: EngagementService;
   readonly audit?: AuditService;
   readonly logger?: {
@@ -83,7 +78,6 @@ export class LeaderboardTelegramProcessor {
   private readonly encryptionKey: string;
   private readonly outbox: LeaderboardTelegramOutboxService;
   private readonly client: LeaderboardTelegramClient;
-  private readonly domain: PrismaLeaderboardService;
   private readonly engagement: EngagementService;
   private readonly audit: AuditService;
   private readonly logger: LeaderboardTelegramProcessorDeps["logger"];
@@ -93,7 +87,6 @@ export class LeaderboardTelegramProcessor {
     this.encryptionKey = deps.encryptionKey;
     this.outbox = deps.outbox;
     this.client = deps.client ?? new HttpLeaderboardTelegramClient();
-    this.domain = deps.domain ?? new PrismaLeaderboardService(deps.prisma);
     this.engagement = deps.engagement ?? new EngagementService(deps.prisma, deps.outbox);
     this.audit = deps.audit ?? new AuditService(deps.prisma);
     this.logger = deps.logger;
@@ -122,6 +115,13 @@ export class LeaderboardTelegramProcessor {
 
     const row = await this.prisma.leaderboardTelegramOutbox.findUnique({ where: { id: jobId } });
     if (!row) return;
+    if (row.jobType === "VERIFY_MEMBERSHIP") {
+      await this.prisma.leaderboardTelegramOutbox.updateMany({
+        where: { id: row.id, status: "DISPATCHING" },
+        data: { status: "CANCELLED", cancelledAt: new Date() }
+      });
+      return;
+    }
 
     const attempt = row.attemptCount;
     this.logger?.info(
@@ -175,9 +175,6 @@ export class LeaderboardTelegramProcessor {
             },
             "leaderboard.refresh.telegram_edit_succeeded"
           );
-          break;
-        case "VERIFY_MEMBERSHIP":
-          await this.processVerifyMembership(row, integration, token);
           break;
         case "POST_PUBLIC_RESULTS":
           await this.processPostResults(row, integration, token);
@@ -269,12 +266,7 @@ export class LeaderboardTelegramProcessor {
 
       await this.completeOrRequeue(row.id, row.jobType, requeueDepth);
     } catch (error) {
-      await this.handleFailure(row.id, integration.id, attempt, error, {
-        jobType: row.jobType,
-        workspaceId: row.workspaceId,
-        ownerCoadminUserId: row.ownerCoadminUserId,
-        competitionId: row.competitionId
-      });
+      await this.handleFailure(row.id, integration.id, attempt, error);
     }
   }
 
@@ -468,221 +460,6 @@ export class LeaderboardTelegramProcessor {
     }
   }
 
-
-  private async processVerifyMembership(
-    row: { id: string; workspaceId: string; ownerCoadminUserId: string; competitionId: string | null },
-    integration: { id: string; channelId: string | null },
-    token: string
-  ): Promise<void> {
-    if (!integration.channelId || !row.competitionId) {
-      throw permanentError("CHANNEL_OR_COMPETITION_MISSING", "Channel or competition missing for membership verify");
-    }
-
-    const competition = await this.prisma.leaderboardCompetition.findFirst({
-      where: {
-        id: row.competitionId,
-        workspaceId: row.workspaceId,
-        ownerCoadminUserId: row.ownerCoadminUserId,
-        status: { in: ["FROZEN", "FINALIZED"] }
-      }
-    });
-    if (!competition) {
-      throw permanentError("COMPETITION_NOT_FROZEN", "Competition is not frozen for membership verify");
-    }
-    if (competition.status === "FINALIZED" && competition.bonusDrawStatus !== "PENDING") {
-      return;
-    }
-
-    // One check per candidate per job. Unresolved players are retried by the
-    // outbox backoff, not by an immediate tight loop against Telegram.
-    const checkedThisJob = new Set<string>();
-    let verified = 0;
-    let latestPlan = planMembershipVerification([]);
-    while (verified < MAX_VERIFY_CANDIDATES) {
-      const candidates = await this.prisma.giveawayEligibilityCandidate.findMany({
-        where: { competitionId: competition.id, ownerCoadminUserId: row.ownerCoadminUserId },
-        orderBy: { leaderboardRank: "asc" }
-      });
-      latestPlan = planMembershipVerification(candidates);
-      const pending = latestPlan.toVerify.filter((candidate) => !checkedThisJob.has(candidate.crmContactId));
-      if (latestPlan.resolved || pending.length === 0) break;
-
-      const batch = pending.slice(0, Math.min(VERIFY_CONCURRENCY, MAX_VERIFY_CANDIDATES - verified));
-      await Promise.all(
-        batch.map((candidate) =>
-          this.verifyOneCandidate({
-            workspaceId: row.workspaceId,
-            ownerCoadminUserId: row.ownerCoadminUserId,
-            competitionId: competition.id,
-            candidateId: candidate.crmContactId,
-            integrationId: integration.id,
-            channelId: integration.channelId!,
-            token
-          })
-        )
-      );
-      for (const candidate of batch) checkedThisJob.add(candidate.crmContactId);
-      verified += batch.length;
-      if (batch.length === 0) break;
-    }
-
-    const candidates = await this.prisma.giveawayEligibilityCandidate.findMany({
-      where: { competitionId: competition.id, ownerCoadminUserId: row.ownerCoadminUserId },
-      orderBy: { leaderboardRank: "asc" }
-    });
-    latestPlan = planMembershipVerification(candidates);
-
-    await this.prisma.leaderboardBotIntegration.update({
-      where: { id: integration.id },
-      data: { lastMembershipCheckAt: new Date() }
-    });
-
-    const stillOpen = competition.status === "FROZEN" || competition.bonusDrawStatus === "PENDING";
-    if (competition.status === "FROZEN" && latestPlan.prizeResolved) {
-      try {
-        await this.domain.attemptAutoFinalize(row.workspaceId, row.ownerCoadminUserId, competition.id, new Date());
-      } catch (error) {
-        this.logger?.error(
-          { err: error, workspaceId: row.workspaceId, ownerCoadminUserId: row.ownerCoadminUserId, competitionId: competition.id },
-          "leaderboard.verify_membership.auto_finalize_failed"
-        );
-        throw error;
-      }
-    }
-
-    if (
-      stillOpen &&
-      latestPlan.prizeResolved &&
-      latestPlan.freeplayResolved &&
-      typeof this.domain.attemptCompleteFreeplayDraw === "function"
-    ) {
-      await this.domain.attemptCompleteFreeplayDraw(row.workspaceId, row.ownerCoadminUserId, competition.id, new Date());
-    }
-
-    if (!latestPlan.prizeResolved || (stillOpen && !latestPlan.freeplayResolved)) {
-      const unresolved = latestPlan.toVerify.map((candidate) => {
-        const rowMatch = candidates.find((item) => item.crmContactId === candidate.crmContactId);
-        return {
-          crmContactId: candidate.crmContactId,
-          leaderboardRank: candidate.leaderboardRank,
-          verificationErrorCode: rowMatch?.verificationErrorCode ?? null,
-          verificationErrorMessage: rowMatch?.verificationErrorMessage ?? null
-        };
-      });
-      this.logger?.warn(
-        {
-          workspaceId: row.workspaceId,
-          ownerCoadminUserId: row.ownerCoadminUserId,
-          competitionId: competition.id,
-          prizeResolved: latestPlan.prizeResolved,
-          freeplayResolved: latestPlan.freeplayResolved,
-          unresolved
-        },
-        "leaderboard.verify_membership.unresolved"
-      );
-      throw retryableJobError(
-        latestPlan.prizeResolved ? "FREEPLAY_UNRESOLVED" : "MEMBERSHIP_UNRESOLVED",
-        `Membership is still unresolved for competition ${competition.id}`
-      );
-    }
-  }
-
-  private async verifyOneCandidate(input: {
-    workspaceId: string;
-    ownerCoadminUserId: string;
-    competitionId: string;
-    candidateId: string;
-    integrationId: string;
-    channelId: string;
-    token: string;
-  }): Promise<void> {
-    const contact = await this.prisma.crmContact.findFirst({
-      where: { id: input.candidateId, workspaceId: input.workspaceId }
-    });
-
-    if (!contact || contact.kind !== "PRIVATE" || !/^\d+$/.test(contact.telegramPeerId)) {
-      await this.domain.setMembershipEligibility({
-        workspaceId: input.workspaceId,
-        ownerCoadminUserId: input.ownerCoadminUserId,
-        competitionId: input.competitionId,
-        crmContactId: input.candidateId,
-        membershipStatus: "PENDING_REVIEW",
-        actorUserId: input.ownerCoadminUserId,
-        reason: "Missing stable private Telegram user id for membership check",
-        idempotencyKey: `lb:verify-result:${input.competitionId}:${input.candidateId}:missing-peer`,
-        verificationSource: "TELEGRAM_BOT_API",
-        telegramChatMemberStatus: null,
-        verifiedChannelId: input.channelId,
-        botIntegrationId: input.integrationId,
-        verificationErrorCode: "MISSING_TELEGRAM_USER_ID",
-        verificationErrorMessage: "CrmContact is not PRIVATE with a numeric telegramPeerId",
-        allowTelegramOverwrite: true
-      });
-      return;
-    }
-
-    try {
-      const member = await this.client.getChatMember(input.token, input.channelId, contact.telegramPeerId);
-      const mapped = mapTelegramChatMemberStatus(member.status);
-      await this.domain.setMembershipEligibility({
-        workspaceId: input.workspaceId,
-        ownerCoadminUserId: input.ownerCoadminUserId,
-        competitionId: input.competitionId,
-        crmContactId: input.candidateId,
-        membershipStatus: mapped.membershipStatus,
-        actorUserId: input.ownerCoadminUserId,
-        reason: "Telegram Bot API membership verification",
-        ineligibilityReason: mapped.ineligibilityReason,
-        idempotencyKey: `lb:verify-result:${input.competitionId}:${input.candidateId}:${member.status}`,
-        verificationSource: "TELEGRAM_BOT_API",
-        telegramChatMemberStatus: member.status,
-        verifiedChannelId: input.channelId,
-        botIntegrationId: input.integrationId,
-        verificationErrorCode: null,
-        verificationErrorMessage: null,
-        allowTelegramOverwrite: true
-      });
-    } catch (error) {
-      const code =
-        error instanceof LeaderboardTelegramApiError
-          ? String(error.telegramErrorCode ?? error.httpStatus)
-          : "TELEGRAM_API_ERROR";
-      const message =
-        error instanceof LeaderboardTelegramApiError ? error.description : "Membership check failed";
-      // Technical failure must stay PENDING_REVIEW — never auto NOT_ELIGIBLE.
-      await this.domain.setMembershipEligibility({
-        workspaceId: input.workspaceId,
-        ownerCoadminUserId: input.ownerCoadminUserId,
-        competitionId: input.competitionId,
-        crmContactId: input.candidateId,
-        membershipStatus: "PENDING_REVIEW",
-        actorUserId: input.ownerCoadminUserId,
-        reason: "Telegram membership API failure",
-        idempotencyKey: `lb:verify-result:${input.competitionId}:${input.candidateId}:error:${code}`,
-        verificationSource: "TELEGRAM_BOT_API",
-        telegramChatMemberStatus: null,
-        verifiedChannelId: input.channelId,
-        botIntegrationId: input.integrationId,
-        verificationErrorCode: truncate(code, 120),
-        verificationErrorMessage: truncate(message, 500),
-        allowTelegramOverwrite: true
-      });
-
-      // Per-user ambiguity (including HTTP 400 "member not found") stays
-      // PENDING_REVIEW. Auth failures and rate limits fail the job so the
-      // outbox backoff can retry without treating the player as ineligible.
-      if (
-        error instanceof LeaderboardTelegramApiError &&
-        (error.httpStatus === 401 ||
-          error.httpStatus === 403 ||
-          error.telegramErrorCode === 401 ||
-          error.telegramErrorCode === 403 ||
-          error.retryAfterSeconds != null)
-      ) {
-        throw error;
-      }
-    }
-  }
 
   private async processPostResults(
     row: { id: string; workspaceId: string; ownerCoadminUserId: string; competitionId: string | null },
@@ -1379,7 +1156,7 @@ export class LeaderboardTelegramProcessor {
       totalPoints: standing?.totalPoints ?? payout?.points ?? 0,
       prizeRank: payout?.prizeRank ?? null,
       payoutCents: payout?.payoutCents ?? null,
-      membershipStatus: candidate?.membershipStatus ?? "PENDING_REVIEW",
+      membershipStatus: candidate && !isLeaderboardPrizeEligible(candidate) ? "NOT_ELIGIBLE" : "ELIGIBLE",
       ineligibilityReason: candidate?.ineligibilityReason ?? null,
       prizePoolCents: competition.prizePoolCents
     });
@@ -1391,13 +1168,7 @@ export class LeaderboardTelegramProcessor {
     outboxId: string,
     integrationId: string,
     attempt: number,
-    error: unknown,
-    context?: {
-      readonly jobType: string;
-      readonly workspaceId: string;
-      readonly ownerCoadminUserId: string;
-      readonly competitionId: string | null;
-    }
+    error: unknown
   ): Promise<void> {
     const apiError = error instanceof LeaderboardTelegramApiError ? error : null;
     const permanent =
@@ -1413,16 +1184,7 @@ export class LeaderboardTelegramProcessor {
         : "Telegram job failed";
 
     if (permanent || attempt >= MAX_ATTEMPTS) {
-      const verifyExhausted = context?.jobType === "VERIFY_MEMBERSHIP" && !permanent && attempt >= MAX_ATTEMPTS;
-      await this.failPermanent(
-        outboxId,
-        verifyExhausted ? null : integrationId,
-        truncate(code, 120),
-        truncate(message, 500)
-      );
-      if (verifyExhausted && context?.competitionId) {
-        await this.recordVerificationExhausted(context.workspaceId, context.ownerCoadminUserId, context.competitionId, message);
-      }
+      await this.failPermanent(outboxId, integrationId, truncate(code, 120), truncate(message, 500));
       return;
     }
 
@@ -1482,44 +1244,7 @@ export class LeaderboardTelegramProcessor {
     );
   }
 
-  /** One audit row per competition when membership retries are exhausted. Scheduler ticks do not write it again. */
-  private async recordVerificationExhausted(
-    workspaceId: string,
-    ownerCoadminUserId: string,
-    competitionId: string,
-    message: string
-  ): Promise<void> {
-    const existing = await this.prisma.auditLog.findFirst({
-      where: {
-        workspaceId,
-        action: "leaderboard.verification_exhausted",
-        metadata: { path: ["competitionId"], equals: competitionId }
-      },
-      select: { id: true }
-    });
-    if (existing) return;
-    const pending = await this.prisma.giveawayEligibilityCandidate.findMany({
-      where: { competitionId, ownerCoadminUserId, membershipStatus: "PENDING_REVIEW" },
-      orderBy: { leaderboardRank: "asc" },
-      select: {
-        crmContactId: true,
-        leaderboardRank: true,
-        verificationErrorCode: true,
-        verificationErrorMessage: true
-      }
-    });
-    await this.audit.record({
-      workspaceId,
-      actorId: null,
-      action: "leaderboard.verification_exhausted",
-      metadata: {
-        competitionId,
-        ownerCoadminUserId,
-        message,
-        pending
-      }
-    });
-  }
+
 }
 
 function isMessageEditRecoverable(error: unknown): boolean {
@@ -1540,12 +1265,6 @@ function permanentError(code: string, message: string): Error & { permanent: boo
   return err;
 }
 
-function retryableJobError(code: string, message: string): Error & { permanent: boolean; code: string } {
-  const err = new Error(message) as Error & { permanent: boolean; code: string };
-  err.permanent = false;
-  err.code = code;
-  return err;
-}
 
 function truncate(value: string, max: number): string {
   return value.length <= max ? value : value.slice(0, max);

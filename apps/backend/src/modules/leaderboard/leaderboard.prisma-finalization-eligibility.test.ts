@@ -34,8 +34,7 @@ function candidate(
 }
 
 async function buildPersistedWinners(
-  rows: readonly ReturnType<typeof candidate>[],
-  options?: { readonly force?: boolean }
+  rows: readonly ReturnType<typeof candidate>[]
 ) {
   const findMany = vi.fn().mockResolvedValue(rows);
   const prisma = { giveawayEligibilityCandidate: { findMany } } as unknown as PrismaClient;
@@ -45,15 +44,14 @@ async function buildPersistedWinners(
       buildAutomaticWinnersPayloadTx(
         tx: PrismaClient,
         id: string,
-        pool: number,
-        options?: { readonly force?: boolean }
-      ): Promise<{ winnersPayload: unknown[]; skippedPendingReviewCrmContactIds: readonly string[] }>;
+        pool: number
+      ): Promise<{ winnersPayload: unknown[] }>;
     }
-  ).buildAutomaticWinnersPayloadTx(prisma, competitionId, 10_000, options);
+  ).buildAutomaticWinnersPayloadTx(prisma, competitionId, 10_000);
   return { ...result, findMany };
 }
 
-describe("Prisma leaderboard finalization eligibility (strict — manual finalize)", () => {
+describe("Prisma leaderboard finalization eligibility", () => {
   it("skips NOT_ELIGIBLE while preserving leaderboard ranks and Top 3 prize ranks", async () => {
     const { winnersPayload, findMany } = await buildPersistedWinners([
       candidate(1, "NOT_ELIGIBLE"),
@@ -73,73 +71,23 @@ describe("Prisma leaderboard finalization eligibility (strict — manual finaliz
     ]);
   });
 
-  it("blocks (strict/non-forced) when PENDING_REVIEW is reached before Top 3 is determined", async () => {
-    await expect(
-      buildPersistedWinners([
-        candidate(1, "ELIGIBLE"),
-        candidate(2, "PENDING_REVIEW"),
-        candidate(3, "ELIGIBLE"),
-        candidate(4, "ELIGIBLE")
-      ])
-    ).rejects.toMatchObject({ code: "PENDING_REVIEW_BLOCKS_FINALIZE" });
-  });
 });
 
-describe("Prisma leaderboard finalization eligibility (automatic finalize is strict)", () => {
-  it("blocks when a higher-ranked player is still PENDING_REVIEW, even if force is requested", async () => {
-    await expect(
-      buildPersistedWinners(
-        [
-          candidate(1, "ELIGIBLE"),
-          candidate(2, "PENDING_REVIEW"),
-          candidate(3, "ELIGIBLE"),
-          candidate(4, "ELIGIBLE")
-        ],
-        { force: true }
-      )
-    ).rejects.toMatchObject({ code: "PENDING_REVIEW_BLOCKS_FINALIZE" });
-  });
+describe("Prisma leaderboard finalization eligibility with independent exclusions", () => {
 
-  it("a confirmed NOT_ELIGIBLE #1 is skipped and #4 replaces them, unaffected by force mode", async () => {
+  it("a confirmed NOT_ELIGIBLE #1 is skipped and #4 replaces them, under the new rule", async () => {
     const { winnersPayload } = await buildPersistedWinners(
       [
         candidate(1, "NOT_ELIGIBLE"),
         candidate(2, "ELIGIBLE"),
         candidate(3, "ELIGIBLE"),
         candidate(4, "ELIGIBLE")
-      ],
-      { force: true }
+      ]
     );
     expect(winnersPayload.map((w: any) => w.leaderboardRank)).toEqual([2, 3, 4]);
   });
 
-  it("does not finalize a short winner list while a later candidate is unresolved", async () => {
-    await expect(
-      buildPersistedWinners(
-        [
-          candidate(1, "ELIGIBLE"),
-          candidate(2, "NOT_ELIGIBLE"),
-          candidate(3, "PENDING_REVIEW")
-        ],
-        { force: true }
-      )
-    ).rejects.toMatchObject({ code: "PENDING_REVIEW_BLOCKS_FINALIZE" });
-  });
 
-  it("does not let lower eligible players displace unresolved players above them", async () => {
-    await expect(
-      buildPersistedWinners(
-        [
-          candidate(1, "PENDING_REVIEW"),
-          candidate(2, "NOT_ELIGIBLE"),
-          candidate(3, "PENDING_REVIEW"),
-          candidate(4, "ELIGIBLE"),
-          candidate(5, "ELIGIBLE")
-        ],
-        { force: true }
-      )
-    ).rejects.toMatchObject({ code: "PENDING_REVIEW_BLOCKS_FINALIZE" });
-  });
 });
 
 describe("Prisma leaderboard bonus persistence", () => {
@@ -169,7 +117,7 @@ describe("Prisma leaderboard bonus persistence", () => {
         tx: PrismaClient,
         competition: object,
         now: Date
-      ): Promise<{ award: unknown; skippedPendingReviewCrmContactIds: readonly string[] }>;
+      ): Promise<{ award: unknown }>;
     }).ensureLeaderboardBonusAwardTx(tx as unknown as PrismaClient, {
       id: competitionId,
       workspaceId: "00000000-0000-4000-8000-000000000002",
@@ -197,7 +145,7 @@ describe("Prisma leaderboard bonus persistence", () => {
         tx: PrismaClient,
         competition: object,
         now: Date
-      ): Promise<{ award: unknown; skippedPendingReviewCrmContactIds: readonly string[] }>;
+      ): Promise<{ award: unknown }>;
     }).ensureLeaderboardBonusAwardTx(tx as unknown as PrismaClient, {
       id: competitionId,
       workspaceId: "00000000-0000-4000-8000-000000000002",
@@ -208,27 +156,8 @@ describe("Prisma leaderboard bonus persistence", () => {
     expect(tx.leaderboardBonusAward.create).not.toHaveBeenCalled();
   });
 
-  it("strict mode still blocks on an unresolved rank 4-10 candidate", async () => {
-    const tx = {
-      leaderboardBonusAward: { findUnique: vi.fn(async () => null), create: vi.fn() },
-      giveawayEligibilityCandidate: {
-        findMany: vi.fn(async () => [candidate(4, "PENDING_REVIEW"), candidate(5, "ELIGIBLE")])
-      },
-      freeplayClaim: { upsert: vi.fn() }
-    };
-    const service = new PrismaLeaderboardService(tx as unknown as PrismaClient);
-    await expect(
-      (service as unknown as {
-        ensureLeaderboardBonusAwardTx(tx: PrismaClient, competition: object, now: Date): Promise<unknown>;
-      }).ensureLeaderboardBonusAwardTx(tx as unknown as PrismaClient, {
-        id: competitionId,
-        workspaceId: "00000000-0000-4000-8000-000000000002",
-        ownerCoadminUserId: "00000000-0000-4000-8000-000000000003"
-      }, new Date())
-    ).rejects.toMatchObject({ code: "PENDING_REVIEW_BLOCKS_FINALIZE" });
-  });
 
-  it("force mode excludes an unresolved rank 4-10 candidate from the draw instead of blocking", async () => {
+  it("can persist a Freeplay win for a legacy pending candidate", async () => {
     const rows = [candidate(4, "PENDING_REVIEW"), candidate(5, "ELIGIBLE")];
     let stored: Record<string, unknown> | null = null;
     const tx = {
@@ -244,9 +173,8 @@ describe("Prisma leaderboard bonus persistence", () => {
       ensureLeaderboardBonusAwardTx(
         tx: PrismaClient,
         competition: object,
-        now: Date,
-        options?: { readonly force?: boolean }
-      ): Promise<{ award: unknown; skippedPendingReviewCrmContactIds: readonly string[] }>;
+        now: Date
+      ): Promise<{ award: unknown }>;
     }).ensureLeaderboardBonusAwardTx(
       tx as unknown as PrismaClient,
       {
@@ -254,10 +182,9 @@ describe("Prisma leaderboard bonus persistence", () => {
         workspaceId: "00000000-0000-4000-8000-000000000002",
         ownerCoadminUserId: "00000000-0000-4000-8000-000000000003"
       },
-      new Date(),
-      { force: true }
+      new Date()
     );
-    expect(result.skippedPendingReviewCrmContactIds).toEqual([rows[0]!.crmContactId]);
-    expect(stored).toMatchObject({ crmContactId: rows[1]!.crmContactId, leaderboardRank: 5 });
+    expect(result.award).toBeTruthy();
+    expect(stored).toMatchObject({ crmContactId: rows[0]!.crmContactId, leaderboardRank: 4 });
   });
 });

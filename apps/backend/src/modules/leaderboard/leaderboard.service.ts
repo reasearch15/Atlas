@@ -35,11 +35,9 @@ import {
   participantTransferUnsupported,
   payoutAlreadySettled,
   payoutNotFound,
-  pendingReviewBlocksFinalize,
   referralAlreadyExists,
   referralNotFound,
   selfReferralForbidden,
-  telegramEligibilityOverrideRequired
 } from "./leaderboard.errors";
 import { milestonesToAward, milestonesToReverse } from "./milestones";
 import { assertAllowedPoolRate, depositPointsFromCumulativeCents, poolContributionCents, splitPrizePool } from "./points-math";
@@ -834,14 +832,10 @@ export class LeaderboardService {
       const candidates = this.store.eligibilityCandidates
         .filter((c) => c.competitionId === competition.id)
         .sort((a, b) => a.leaderboardRank - b.leaderboardRank);
-      const selection = selectPrizeWinnersFromEligibility(candidates);
-      if (!selection.ok) {
-        throw pendingReviewBlocksFinalize(selection.pendingCrmContactIds);
-      }
-
-      const winnerCount = Math.min(selection.winners.length, 3) as 0 | 1 | 2 | 3;
+      const winners = selectPrizeWinnersFromEligibility(candidates);
+      const winnerCount = winners.length as 0 | 1 | 2 | 3;
       const splits = winnerCount === 0 ? [] : splitPrizePool(snapshot.prizePoolCents, winnerCount);
-      const winnersPayload = selection.winners.map((winner) => {
+      const winnersPayload = winners.map((winner) => {
         const split = splits.find((s) => s.rank === winner.prizeRank)!;
         return {
           prizeRank: winner.prizeRank,
@@ -926,21 +920,6 @@ export class LeaderboardService {
       );
       if (!candidate) throw candidateNotFound();
       if (candidate.ownerCoadminUserId !== input.ownerCoadminUserId) throw ownerMismatch();
-
-      const isBotApiTerminal =
-        candidate.verificationSource === "TELEGRAM_BOT_API" &&
-        (candidate.membershipStatus === "ELIGIBLE" || candidate.membershipStatus === "NOT_ELIGIBLE");
-      if (
-        isBotApiTerminal &&
-        source === "MANUAL" &&
-        !input.allowTelegramOverwrite &&
-        input.explicitOverride !== true
-      ) {
-        throw telegramEligibilityOverrideRequired();
-      }
-      if (isBotApiTerminal && source === "MANUAL" && input.explicitOverride === true && !input.reason?.trim()) {
-        throw missingReason();
-      }
 
       candidate.membershipStatus = input.membershipStatus;
       candidate.ineligibilityReason =
@@ -1332,7 +1311,7 @@ export class LeaderboardService {
         crmContactId: standing.crmContactId,
         leaderboardRank: index + 1,
         totalPoints: standing.totalPoints,
-        membershipStatus: "PENDING_REVIEW",
+        membershipStatus: "ELIGIBLE",
         ineligibilityReason: null,
         resolvedAt: null,
         resolvedByUserId: null,

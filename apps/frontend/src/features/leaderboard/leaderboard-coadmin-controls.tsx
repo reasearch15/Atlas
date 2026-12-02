@@ -451,7 +451,7 @@ export function LeaderboardCoadminControls() {
             <div className="space-y-1">
               <h3 className="text-sm font-semibold text-foreground">Telegram bot integration</h3>
               <p className="text-xs text-muted-foreground">
-                Dedicated Bot API bot for the public leaderboard channel and prize membership checks.
+                Dedicated Bot API bot for the public leaderboard channel.
                 Token is never shown after connect.
               </p>
             </div>
@@ -800,27 +800,6 @@ export function LeaderboardCoadminControls() {
                   </Button>
                 </div>
 
-                {competition?.status === "FROZEN" ? (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    className="h-8 px-3 text-xs"
-                    disabled={pending}
-                    onClick={() =>
-                      void runAction(async () => {
-                        await api.leaderboardVerifyMembership(competition.competitionId);
-                        toast.success("Membership verification queued.");
-                        const nextReview = await api.leaderboardCompetitionReview(
-                          competition.competitionId
-                        );
-                        setReview(nextReview);
-                      })
-                    }
-                  >
-                    Verify membership now
-                  </Button>
-                ) : null}
-
                 <div className="space-y-2 border-t pt-3">
                   <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
                     Participant backfill (sole-owner workspaces)
@@ -1162,7 +1141,7 @@ export function LeaderboardCoadminControls() {
               <div className="space-y-1">
                 <h3 className="text-sm font-semibold text-foreground">Pending leaderboard finalizations</h3>
                 <p className="text-xs text-amber-900">
-                  These rounds still need membership verification. The current competition above stays active.
+                  Atlas automatically processes these rounds.
                 </p>
               </div>
               <ul className="space-y-3">
@@ -1176,35 +1155,7 @@ export function LeaderboardCoadminControls() {
                         </p>
                         <p className="text-muted-foreground">Ends {formatDateTime(item.endsAt)}</p>
                         <p className="break-all text-muted-foreground">Competition {item.competitionId}</p>
-                        <p>
-                          Verification {item.verificationStatus} · attempt {item.attemptCount}
-                          {item.attemptCount >= 12 ? " · retries exhausted" : ""}
-                        </p>
-                        <p>
-                          Unresolved ranks:{" "}
-                          {item.unresolvedRanks.length > 0
-                            ? item.unresolvedRanks.map((rank) => `#${rank.rank}`).join(", ")
-                            : "none"}
-                        </p>
-                        {item.lastVerificationError ? (
-                          <p className="text-amber-950">Last verification error: {item.lastVerificationError}</p>
-                        ) : null}
                       </div>
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        className="h-8 px-3 text-xs"
-                        disabled={pending}
-                        onClick={() =>
-                          void runAction(async () => {
-                            await api.leaderboardVerifyMembership(item.competitionId);
-                            toast.success("Membership verification queued.");
-                            await refreshCore();
-                          })
-                        }
-                      >
-                        Retry membership verification
-                      </Button>
                     </div>
                   </li>
                 ))}
@@ -1220,8 +1171,7 @@ export function LeaderboardCoadminControls() {
                   Frozen review / finalize / payouts
                 </h3>
                 <p className="text-xs text-amber-800">
-                  Leaderboard rank is not the same as prize rank. Prize winners are selected only from
-                  eligible players after membership review.
+                  Prizes follow frozen rank order among eligible players.
                 </p>
               </div>
 
@@ -1247,7 +1197,7 @@ export function LeaderboardCoadminControls() {
                             <th className="px-2 py-2 font-semibold">LB rank</th>
                             <th className="px-2 py-2 font-semibold">Player</th>
                             <th className="px-2 py-2 font-semibold">Points</th>
-                            <th className="px-2 py-2 font-semibold">Membership</th>
+                            <th className="px-2 py-2 font-semibold">Eligibility</th>
                             <th className="px-2 py-2 font-semibold">Prize rank</th>
                             <th className="px-2 py-2 font-semibold">Set status</th>
                           </tr>
@@ -1260,7 +1210,7 @@ export function LeaderboardCoadminControls() {
                               <td className="px-2 py-2">{candidate.totalPoints}</td>
                               <td className="px-2 py-2 text-xs">
                                 {candidate.membershipStatus === "PENDING_REVIEW"
-                                  ? "Subscription verification pending"
+                                  ? "Eligible"
                                   : candidate.membershipStatus}
                               </td>
                               <td className="px-2 py-2">
@@ -1272,7 +1222,7 @@ export function LeaderboardCoadminControls() {
                                 ) : (
                                   <div className="flex flex-wrap gap-1">
                                     {(
-                                      ["ELIGIBLE", "NOT_ELIGIBLE", "PENDING_REVIEW"] as const
+                                      ["ELIGIBLE", "NOT_ELIGIBLE"] as const
                                     ).map((status) => (
                                       <Button
                                         key={status}
@@ -1288,7 +1238,7 @@ export function LeaderboardCoadminControls() {
                                           void setEligibility(candidate.crmContactId, status)
                                         }
                                       >
-                                        {status === "PENDING_REVIEW" ? "Pending" : status}
+                                        {status}
                                       </Button>
                                     ))}
                                   </div>
@@ -1307,7 +1257,7 @@ export function LeaderboardCoadminControls() {
                     </h4>
                     {review.prizeWinnersPreview.length === 0 ? (
                       <p className="text-sm text-muted-foreground">
-                        No prize winners selected yet (pending eligibility may block selection).
+                        No prize winners selected.
                       </p>
                     ) : (
                       <ul className="space-y-1 text-sm">

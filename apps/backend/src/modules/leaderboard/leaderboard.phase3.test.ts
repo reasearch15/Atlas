@@ -240,7 +240,7 @@ describe("Phase 3 domain: reverse + finalize + payout", () => {
     expect(bDeposit.ownerCoadminUserId).not.toBe(deposit.ownerCoadminUserId);
   });
 
-  it("finalize ACTIVE blocked; FROZEN works; double finalize safe; pending review blocks", async () => {
+  it("rejects active finalization and safely replays frozen finalization", async () => {
     const { service, store } = createDomain();
     const now = chicagoWallTimeToUtc("2024-01-10T12:00:00");
     await bindAndEnable(service, ownerA, [playerA, playerB], now);
@@ -277,17 +277,6 @@ describe("Phase 3 domain: reverse + finalize + payout", () => {
     const boundary = chicagoWallTimeToUtc("2024-01-16T21:00:00");
     await service.ensureCurrentCompetition(workspaceId, ownerA, boundary);
     const frozen = store.competitions.find((c) => c.status === "FROZEN")!;
-
-    await expect(
-      service.finalizeCompetition({
-        workspaceId,
-        ownerCoadminUserId: ownerA,
-        competitionId: frozen.id,
-        actorUserId: ownerA,
-        idempotencyKey: "fin-pending",
-        now: boundary
-      })
-    ).rejects.toMatchObject({ code: "PENDING_REVIEW_BLOCKS_FINALIZE" });
 
     await service.setMembershipEligibility({
       workspaceId,

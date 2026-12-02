@@ -16,9 +16,6 @@ import {
 import { PlayerSearchAutocomplete } from "./player-search-autocomplete";
 import { WheelSpinPanel } from "./wheel-spin-panel";
 
-const SUBSCRIPTION_REMINDER =
-  "Prize reminder: winners must be subscribed to the official leaderboard Telegram channel at the eligibility deadline.";
-
 type PendingAction = "deposit" | "referral" | "promotion" | "give-info" | "bind" | null;
 
 export interface CrmGiveawaySectionProps {
@@ -260,7 +257,6 @@ export function CrmGiveawaySection({ chatId, crmContactId, role }: CrmGiveawaySe
             <BreakdownChip label="Wheel" value={formatPoints(status?.wheelPoints)} />
           </div>
 
-          <p className="text-[11px] leading-snug text-muted-foreground">{SUBSCRIPTION_REMINDER}</p>
 
           {bound && status?.wheel ? (
             <WheelSpinPanel
