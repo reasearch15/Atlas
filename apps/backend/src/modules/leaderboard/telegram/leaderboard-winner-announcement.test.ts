@@ -286,10 +286,11 @@ describe("permanent competition publication", () => {
     }
   });
 
-  it("recovers a rejected picture after worker restart independently of the final-board job", async () => {
+  it("recovers a rejected picture after the old retry limit and a worker restart", async () => {
     const { prisma, outbox, chat, failures, newWorker } = setupChannel();
     await outbox.enqueueFinalizationJobsTx(prisma, { workspaceId, ownerCoadminUserId: ownerId, competitionId });
     const pictureJob = prisma._state.outbox.find((job) => job.jobType === "PUBLISH_WINNERS_PICTURE");
+    pictureJob.attemptCount = 12;
     failures.set("token:sendPhoto", new LeaderboardTelegramApiError({
       httpStatus: 429, description: "Too Many Requests", retryAfterSeconds: 1, permanent: false
     }));

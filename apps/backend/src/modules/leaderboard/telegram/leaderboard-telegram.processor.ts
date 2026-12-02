@@ -1,4 +1,4 @@
-import type { LeaderboardTelegramArtifactType, Prisma, PrismaClient } from "@prisma/client";
+import type { LeaderboardTelegramArtifactType, LeaderboardTelegramJobType, Prisma, PrismaClient } from "@prisma/client";
 import {
   decryptSecret,
   type EncryptedSecret
@@ -266,7 +266,7 @@ export class LeaderboardTelegramProcessor {
 
       await this.completeOrRequeue(row.id, row.jobType, requeueDepth);
     } catch (error) {
-      await this.handleFailure(row.id, integration.id, attempt, error);
+      await this.handleFailure(row.id, integration.id, row.jobType, attempt, error);
     }
   }
 
@@ -1130,6 +1130,7 @@ export class LeaderboardTelegramProcessor {
   private async handleFailure(
     outboxId: string,
     integrationId: string,
+    jobType: LeaderboardTelegramJobType,
     attempt: number,
     error: unknown
   ): Promise<void> {
@@ -1146,16 +1147,16 @@ export class LeaderboardTelegramProcessor {
         ? error.message
         : "Telegram job failed";
 
-    if (permanent || attempt >= MAX_ATTEMPTS) {
+    const permanentPublication = jobType === "POST_PUBLIC_RESULTS" ||
+      jobType === "PUBLISH_FINAL_LEADERBOARD" || jobType === "PUBLISH_WINNERS_PICTURE";
+    if (permanent || (!permanentPublication && attempt >= MAX_ATTEMPTS)) {
       await this.failPermanent(outboxId, integrationId, truncate(code, 120), truncate(message, 500));
       return;
     }
 
     const retryAfterSeconds = apiError?.retryAfterSeconds;
-    const backoffMs =
-      retryAfterSeconds != null
-        ? retryAfterSeconds * 1000
-        : Math.min(60_000, 2 ** Math.min(attempt, 6) * 1000);
+    const maxBackoffSeconds = permanentPublication ? 600 : 60;
+    const backoffMs = (retryAfterSeconds ?? Math.min(maxBackoffSeconds, 2 ** Math.min(attempt, 10))) * 1000;
     const nextAttemptAt = new Date(Date.now() + backoffMs);
 
     await this.prisma.leaderboardTelegramOutbox.update({
@@ -1206,8 +1207,6 @@ export class LeaderboardTelegramProcessor {
       "Leaderboard Telegram job failed permanently"
     );
   }
-
-
 }
 
 function isMessageEditRecoverable(error: unknown): boolean {
