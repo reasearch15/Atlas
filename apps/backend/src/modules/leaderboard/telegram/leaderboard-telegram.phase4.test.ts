@@ -36,6 +36,7 @@ function createMemoryPrisma() {
   const playerLinks: any[] = [];
 
   const prisma = {
+    leaderboardTelegramArtifact: { findFirst: async () => null },
     leaderboardBotPlayerLink: {
       findFirst: async ({ where }: any) =>
         playerLinks.find((l) => {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { encryptSecret } from "@atlas/shared/session-encryption";
 import {
   createFakeLeaderboardTelegramClient,
@@ -27,6 +27,9 @@ function setup(postingEnabled = true) {
     postingEnabled,
     channelId,
     disconnectedAt: null,
+    persistentMessageId: null,
+    persistentMessageCompetitionId: null,
+    lastPublicTop10Json: [],
     lastError: null,
   });
   prisma._state.competitions.push({
@@ -34,6 +37,7 @@ function setup(postingEnabled = true) {
     workspaceId,
     ownerCoadminUserId: ownerId,
     status: "FINALIZED",
+    sequence: 75,
     prizePoolCents: 1000,
     startsAt: new Date(),
     endsAt: new Date(),
@@ -75,15 +79,16 @@ function setup(postingEnabled = true) {
 }
 
 describe("public winner announcement", () => {
-  it("durably creates one results job and one final-board job under repeated projection", async () => {
+  it("durably creates each results artifact job once across repeated scheduler projection", async () => {
     const { prisma, outbox } = setup();
     const input = { workspaceId, ownerCoadminUserId: ownerId, competitionId };
     await outbox.enqueueFinalizationJobsTx(prisma, input);
     await outbox.enqueueFinalizationJobsTx(prisma, input);
-    expect(prisma._state.outbox).toHaveLength(2);
+    expect(prisma._state.outbox).toHaveLength(3);
     expect(prisma._state.outbox.map((row: any) => row.jobType).sort()).toEqual([
       "POST_PUBLIC_RESULTS",
       "PUBLISH_FINAL_LEADERBOARD",
+      "PUBLISH_WINNERS_PICTURE",
     ]);
   });
 
@@ -201,6 +206,119 @@ describe("public winner announcement", () => {
     await processor.processJob(id);
     expect(prisma._state.outbox[0].status).toBe("SUCCEEDED");
     expect(prisma._state.artifacts[0].messageId).toBe("10");
+  });
+});
+
+describe("permanent competition publication", () => {
+  function setupChannel() {
+    const { prisma, outbox } = setup();
+    const chat = { id: Number(channelId), type: "channel", messages: [], members: new Map(), nextMessageId: 10 };
+    const failures = new Map<string, LeaderboardTelegramApiError>();
+    const client = createFakeLeaderboardTelegramClient({
+      bots: new Map([["token", { id: 1, isBot: true, firstName: "Bot" }]]),
+      chats: new Map([[Number(channelId), chat]]),
+      failures
+    });
+    const newWorker = () => new LeaderboardTelegramProcessor({ prisma, encryptionKey, outbox, client });
+    return { prisma, outbox, chat, failures, newWorker };
+  }
+
+  it.each(["before", "after"])("keeps each historical picture when the next live board starts %s publication", async (order) => {
+    const { prisma, outbox, chat, newWorker } = setupChannel();
+    const worker = newWorker();
+    const first = prisma._state.competitions[0];
+    const integration = prisma._state.integrations[0];
+
+    async function refresh(id: string) {
+      await worker.processJob(await outbox.enqueueRefresh(workspaceId, ownerId, id));
+    }
+
+    async function publishRound(id: string) {
+      await outbox.enqueueFinalizationJobsTx(prisma, { workspaceId, ownerCoadminUserId: ownerId, competitionId: id });
+      const jobs = await outbox.wakeFinalizationJobs(ownerId, id);
+      await Promise.all(jobs.flatMap((jobId) => [worker.processJob(jobId), worker.processJob(jobId)]));
+    }
+
+    first.status = "FROZEN";
+    await refresh(first.id);
+    const frozen = prisma._state.artifacts.find((a) => a.artifactType === "FROZEN_LEADERBOARD");
+    expect(frozen).toMatchObject({ competitionId: first.id, status: "SENT" });
+    expect(integration.persistentMessageId).toBeNull();
+
+    first.status = "FINALIZED";
+    const second = { ...first, id: "second-round", sequence: 76, status: "ACTIVE" };
+    prisma._state.competitions.push(second);
+    if (order === "before") await refresh(second.id);
+    const liveBefore = integration.persistentMessageId;
+    await publishRound(first.id);
+    expect(integration.persistentMessageId).toBe(liveBefore);
+
+    const archivedBoard = prisma._state.artifacts.find((a) => a.artifactType === "FINAL_LEADERBOARD");
+    expect(archivedBoard).toMatchObject({ competitionId: first.id, status: "SENT" });
+    expect(archivedBoard.messageId).not.toBe(liveBefore);
+    if (order === "after") {
+      // A legacy release could have put the historical card in the active cursor.
+      integration.persistentMessageId = archivedBoard.messageId;
+      integration.persistentMessageCompetitionId = first.id;
+      await refresh(second.id);
+    }
+    const secondLive = integration.persistentMessageId;
+    expect(integration.persistentMessageCompetitionId).toBe(second.id);
+
+    second.status = "FINALIZED";
+    await publishRound(second.id);
+    const third = { ...second, id: "third-round", sequence: 77, status: "ACTIVE" };
+    prisma._state.competitions.push(third);
+    await refresh(third.id);
+    expect(integration.persistentMessageCompetitionId).toBe(third.id);
+    expect(chat.messages.find((message) => String(message.messageId) === secondLive)?.deleted).toBe(true);
+
+    for (const artifact of prisma._state.artifacts) {
+      expect(chat.messages.find((message) => String(message.messageId) === artifact.messageId)?.deleted).not.toBe(true);
+    }
+    const pictures = prisma._state.artifacts.filter((a) => a.artifactType === "WINNERS_PICTURE");
+    expect(pictures.map((a) => a.competitionId).sort()).toEqual([first.id, second.id].sort());
+    for (const picture of pictures) {
+      expect(chat.messages.find((message) => String(message.messageId) === picture.messageId)).toMatchObject({
+        photo: true,
+        caption: expect.stringContaining("Final results")
+      });
+    }
+  });
+
+  it("recovers a rejected picture after worker restart independently of the final-board job", async () => {
+    const { prisma, outbox, chat, failures, newWorker } = setupChannel();
+    await outbox.enqueueFinalizationJobsTx(prisma, { workspaceId, ownerCoadminUserId: ownerId, competitionId });
+    const pictureJob = prisma._state.outbox.find((job) => job.jobType === "PUBLISH_WINNERS_PICTURE");
+    failures.set("token:sendPhoto", new LeaderboardTelegramApiError({
+      httpStatus: 429, description: "Too Many Requests", retryAfterSeconds: 1, permanent: false
+    }));
+    await newWorker().processJob(pictureJob.id);
+    expect(pictureJob.status).toBe("RETRY_SCHEDULED");
+    expect(prisma._state.artifacts).toHaveLength(0);
+
+    failures.clear();
+    const restarted = newWorker();
+    await Promise.all([restarted.processJob(pictureJob.id), restarted.processJob(pictureJob.id)]);
+    expect(pictureJob.status).toBe("SUCCEEDED");
+    expect(prisma._state.artifacts).toEqual([expect.objectContaining({ artifactType: "WINNERS_PICTURE", status: "SENT" })]);
+    expect(chat.messages).toHaveLength(1);
+  });
+
+  it("does not resend a picture after a restart loses the database acknowledgement", async () => {
+    const { prisma, outbox, chat, newWorker } = setupChannel();
+    await outbox.enqueueFinalizationJobsTx(prisma, { workspaceId, ownerCoadminUserId: ownerId, competitionId });
+    const job = prisma._state.outbox.find((row) => row.jobType === "PUBLISH_WINNERS_PICTURE");
+    const acknowledgement = vi.spyOn(prisma.leaderboardTelegramArtifact, "update");
+    acknowledgement.mockRejectedValueOnce(new Error("database disconnected after send"));
+
+    await newWorker().processJob(job.id);
+    expect(job.status).toBe("RETRY_SCHEDULED");
+    expect(chat.messages).toHaveLength(1);
+    await newWorker().processJob(job.id);
+    expect(job).toMatchObject({ status: "FAILED", lastErrorCode: "DELIVERY_AMBIGUOUS" });
+    expect(prisma._state.artifacts[0].status).toBe("RESERVED");
+    expect(chat.messages).toHaveLength(1);
   });
 });
 

@@ -336,6 +336,7 @@ enum LeaderboardTelegramJobStatus {
 }
 
 enum LeaderboardTelegramArtifactType {
+  FROZEN_LEADERBOARD
   PUBLIC_RESULTS
   FINAL_LEADERBOARD
   WINNERS_PICTURE
@@ -1672,6 +1673,7 @@ model LeaderboardTelegramArtifact {
   @@unique([competitionId, artifactType])
   @@index([ownerCoadminUserId, artifactType, status])
   @@index([botIntegrationId])
+  @@index([chatId, messageId])
   @@map("leaderboard_telegram_artifacts")
 }
 

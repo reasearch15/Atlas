@@ -164,6 +164,9 @@ export function createMemoryPrisma() {
       }
     },
     leaderboardTelegramArtifact: {
+      findFirst: async ({ where }: any) => artifacts.find((a) =>
+        a.chatId === where.chatId && a.messageId === where.messageId
+      ) ?? null,
       findUnique: async ({ where }: any) => {
         if (where.id) return artifacts.find((a) => a.id === where.id) ?? null;
         const key = where.competitionId_artifactType;
@@ -228,6 +231,7 @@ export function createMemoryPrisma() {
         return row;
       }
     },
+    leaderboardBonusAward: { findUnique: async () => null },
     leaderboardStanding: {
       findMany: async ({ where }: any) =>
         standings

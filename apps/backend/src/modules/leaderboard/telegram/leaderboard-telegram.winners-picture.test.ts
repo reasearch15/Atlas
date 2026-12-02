@@ -36,13 +36,18 @@ function createHarness(bonusAward: Record<string, unknown> | null) {
         if (type === "WINNERS_PICTURE") return winnersPictureArtifact;
         return { messageId: "123", chatId: integration.channelId };
       }),
-      upsert: vi.fn(async ({ create }: any) => {
-        winnersPictureArtifact = create;
-        return create;
+      create: vi.fn(async ({ data }: any) => {
+        winnersPictureArtifact = { id: "reservation", ...data };
+        return winnersPictureArtifact;
+      }),
+      update: vi.fn(async ({ data }: any) => {
+        winnersPictureArtifact = { ...winnersPictureArtifact, ...data };
+        return winnersPictureArtifact;
       })
     },
     leaderboardCompetition: {
       findFirst: vi.fn(async () => ({
+        sequence: 75,
         startsAt: new Date("2026-09-01T00:00:00.000Z"),
         endsAt: new Date("2026-09-14T00:00:00.000Z"),
         prizePoolCents: 17500
@@ -65,7 +70,7 @@ function createHarness(bonusAward: Record<string, unknown> | null) {
       update: vi.fn(async () => ({}))
     }
   };
-  const outbox = { enqueueFinalLeaderboard: vi.fn(async () => "final-job") };
+  const outbox = {};
   const processor = new LeaderboardTelegramProcessor({
     prisma: prisma as never,
     encryptionKey: "k".repeat(64),
@@ -119,7 +124,8 @@ describe("winner picture processor", () => {
     );
     expect(sendPhoto).toHaveBeenCalledTimes(1);
     expect(sendPhoto).toHaveBeenCalledWith("token", integration.channelId, Buffer.from("rendered-png"), {
-      filename: "competition-winners.png"
+      filename: "competition-winners.png",
+      caption: expect.stringContaining("Biweekly Leaderboard #75")
     });
   });
 

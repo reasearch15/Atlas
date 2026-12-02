@@ -1,4 +1,4 @@
-import type { Prisma, PrismaClient } from "@prisma/client";
+import type { LeaderboardTelegramArtifactType, Prisma, PrismaClient } from "@prisma/client";
 import {
   decryptSecret,
   type EncryptedSecret
@@ -359,33 +359,47 @@ export class LeaderboardTelegramProcessor {
       typeof row.payloadJson === "object" &&
       (row.payloadJson as { skipRankAnnouncements?: unknown }).skipRankAnnouncements === true;
 
+    const competition = await this.prisma.leaderboardCompetition.findFirst({
+      where: { id: row.competitionId, workspaceId: row.workspaceId, ownerCoadminUserId: row.ownerCoadminUserId },
+      select: { status: true }
+    });
+    if (!competition) throw permanentError("COMPETITION_NOT_FOUND", "Competition not found for refresh");
+    if (competition.status !== "ACTIVE" && competition.status !== "FROZEN") return;
+
+    const frozen = competition.status === "FROZEN";
+    const publish = () => publishPublicLeaderboardSnapshot({
+      prisma: this.prisma,
+      client: this.client,
+      token,
+      workspaceId: row.workspaceId,
+      ownerCoadminUserId: row.ownerCoadminUserId,
+      competitionId: row.competitionId!,
+      integrationId: integration.id,
+      channelId: integration.channelId!,
+      botUsername: integration.botUsername,
+      playTelegramUsername: integration.playTelegramUsername ?? null,
+      brandName: integration.channelTitle ?? null,
+      persistentMessageId: integration.persistentMessageId,
+      persistentMessageCompetitionId: integration.persistentMessageCompetitionId,
+      lastPublicTop10Json: integration.lastPublicTop10Json,
+      mode: frozen ? "frozen" : "replace",
+      ...(frozen ? { deliverArchive: (send: () => Promise<string>) =>
+        this.publishArchive(row, integration, "FROZEN_LEADERBOARD", send)
+      } : {}),
+      skipRankAnnouncements,
+      ...(this.logger ? { logger: this.logger } : {})
+    });
     let published;
     try {
-      published = await publishPublicLeaderboardSnapshot({
-        prisma: this.prisma,
-        client: this.client,
-        token,
-        workspaceId: row.workspaceId,
-        ownerCoadminUserId: row.ownerCoadminUserId,
-        competitionId: row.competitionId,
-        integrationId: integration.id,
-        channelId: integration.channelId,
-        botUsername: integration.botUsername,
-        playTelegramUsername: integration.playTelegramUsername ?? null,
-        brandName: integration.channelTitle ?? null,
-        persistentMessageId: integration.persistentMessageId,
-        persistentMessageCompetitionId: integration.persistentMessageCompetitionId,
-        lastPublicTop10Json: integration.lastPublicTop10Json,
-        mode: "replace",
-        skipRankAnnouncements,
-        ...(this.logger ? { logger: this.logger } : {})
-      });
+      published = await publish();
     } catch (error) {
       if (error instanceof Error && error.message === "COMPETITION_NOT_FOUND") {
         throw permanentError("COMPETITION_NOT_FOUND", "Competition not found for refresh");
       }
       throw error;
     }
+
+    if (frozen) return;
 
     for (const event of published.announcements) {
       await this.outbox.enqueueRankAnnouncement({
@@ -522,40 +536,67 @@ export class LeaderboardTelegramProcessor {
       )
     });
 
-    const reservation = await this.prisma.leaderboardTelegramArtifact.create({
+    await this.publishArchive(row, integration, "PUBLIC_RESULTS", async () =>
+      String((await this.client.sendMessage(token, integration.channelId!, text)).messageId)
+    );
+  }
+
+  private async publishArchive(
+    row: { workspaceId: string; ownerCoadminUserId: string; competitionId: string | null },
+    integration: { id: string; channelId: string | null },
+    artifactType: LeaderboardTelegramArtifactType,
+    send: () => Promise<string>
+  ): Promise<string> {
+    const { competitionId } = row;
+    const { channelId } = integration;
+    if (!competitionId || !channelId) {
+      throw permanentError("CHANNEL_OR_COMPETITION_MISSING", "Channel or competition missing for archive");
+    }
+    const artifacts = this.prisma.leaderboardTelegramArtifact;
+    const existing = await artifacts.findUnique({
+      where: { competitionId_artifactType: { competitionId, artifactType } }
+    });
+    if (existing?.messageId) return existing.messageId;
+    if (existing) {
+      throw permanentError("DELIVERY_AMBIGUOUS", `${artifactType} has a reservation without a Telegram acknowledgement`);
+    }
+    const reservation = await artifacts.create({
       data: {
         workspaceId: row.workspaceId,
         ownerCoadminUserId: row.ownerCoadminUserId,
-        competitionId: competition.id,
+        competitionId,
         botIntegrationId: integration.id,
-        artifactType: "PUBLIC_RESULTS",
+        artifactType,
         status: "RESERVED",
-        chatId: integration.channelId
+        chatId: channelId
       }
     });
-    let sent: Awaited<ReturnType<LeaderboardTelegramClient["sendMessage"]>>;
+
+    let messageId: string;
     try {
-      sent = await this.client.sendMessage(token, integration.channelId, text);
+      messageId = await send();
     } catch (error) {
       if (error instanceof LeaderboardTelegramApiError && error.httpStatus !== 0) {
-        await this.prisma.leaderboardTelegramArtifact.deleteMany({
-          where: { id: reservation.id, status: "RESERVED", messageId: null }
-        });
+        await artifacts.deleteMany({ where: { id: reservation.id, status: "RESERVED", messageId: null } });
         throw error;
       }
-      throw permanentError(
-        "DELIVERY_AMBIGUOUS",
-        "Telegram public-results delivery outcome is unknown; manual reconciliation is required"
-      );
+      throw permanentError("DELIVERY_AMBIGUOUS", `Telegram delivery for ${artifactType} requires reconciliation`);
     }
-    await this.prisma.leaderboardTelegramArtifact.update({
+    const sentAt = new Date();
+    await artifacts.update({
       where: { id: reservation.id },
-      data: { status: "SENT", messageId: String(sent.messageId), sentAt: new Date() }
+      data: {
+        status: "SENT",
+        messageId,
+        sentAt,
+        ...(artifactType === "FINAL_LEADERBOARD" ? { buttonsRemovedAt: sentAt } : {})
+      }
     });
     await this.prisma.leaderboardBotIntegration.update({
       where: { id: integration.id },
-      data: { lastSuccessfulPostAt: new Date(), lastError: null }
+      data: { lastSuccessfulPostAt: sentAt, lastError: null }
     });
+    return messageId;
   }
 
   private async processPublishFinalLeaderboard(
@@ -579,20 +620,7 @@ export class LeaderboardTelegramProcessor {
     if (!integration.channelId || !row.competitionId) {
       throw permanentError("CHANNEL_OR_COMPETITION_MISSING", "Channel or competition missing for final leaderboard");
     }
-    const existing = await this.prisma.leaderboardTelegramArtifact.findUnique({
-      where: {
-        competitionId_artifactType: {
-          competitionId: row.competitionId,
-          artifactType: "FINAL_LEADERBOARD"
-        }
-      }
-    });
-    if (existing?.messageId && existing.chatId) {
-      await this.outbox.enqueueWinnersPicture(row.workspaceId, row.ownerCoadminUserId, row.competitionId);
-      return;
-    }
-
-    const published = await publishPublicLeaderboardSnapshot({
+    await publishPublicLeaderboardSnapshot({
       prisma: this.prisma,
       client: this.client,
       token,
@@ -608,37 +636,10 @@ export class LeaderboardTelegramProcessor {
       persistentMessageCompetitionId: integration.persistentMessageCompetitionId,
       lastPublicTop10Json: integration.lastPublicTop10Json,
       mode: "archive",
+      deliverArchive: (send) => this.publishArchive(row, integration, "FINAL_LEADERBOARD", send),
       skipRankAnnouncements: true,
       ...(this.logger ? { logger: this.logger } : {})
     });
-
-    await this.prisma.leaderboardTelegramArtifact.upsert({
-      where: {
-        competitionId_artifactType: {
-          competitionId: row.competitionId,
-          artifactType: "FINAL_LEADERBOARD"
-        }
-      },
-      create: {
-        workspaceId: row.workspaceId,
-        ownerCoadminUserId: row.ownerCoadminUserId,
-        competitionId: row.competitionId,
-        botIntegrationId: integration.id,
-        artifactType: "FINAL_LEADERBOARD",
-        status: "SENT",
-        chatId: published.channelId,
-        messageId: published.messageId,
-        sentAt: new Date()
-      },
-      update: {
-        botIntegrationId: integration.id,
-        status: "SENT",
-        chatId: published.channelId,
-        messageId: published.messageId,
-        sentAt: new Date()
-      }
-    });
-    await this.outbox.enqueueWinnersPicture(row.workspaceId, row.ownerCoadminUserId, row.competitionId);
   }
 
   private async processPublishWinnersPicture(
@@ -661,19 +662,6 @@ export class LeaderboardTelegramProcessor {
       }
     });
     if (existing?.messageId && existing.chatId) return;
-
-    const finalBoard = await this.prisma.leaderboardTelegramArtifact.findUnique({
-      where: {
-        competitionId_artifactType: {
-          competitionId: row.competitionId,
-          artifactType: "FINAL_LEADERBOARD"
-        }
-      }
-    });
-    if (!finalBoard?.messageId) {
-      await this.outbox.enqueueFinalLeaderboard(row.workspaceId, row.ownerCoadminUserId, row.competitionId);
-      throw new Error("FINAL_LEADERBOARD_NOT_SENT");
-    }
 
     const competition = await this.prisma.leaderboardCompetition.findFirst({
       where: {
@@ -700,7 +688,9 @@ export class LeaderboardTelegramProcessor {
       where: { competitionId: row.competitionId },
       include: { crmContact: { select: PUBLIC_LEADERBOARD_CONTACT_IDENTITY_SELECT } }
     });
+    const competitionName = `Biweekly Leaderboard #${competition.sequence}`;
     const png = await renderWinnersPictureCard({
+      competitionName,
       brandName: integration.channelTitle ?? "SAYU GAMING HUB",
       startsAt: competition.startsAt,
       endsAt: competition.endsAt,
@@ -731,39 +721,12 @@ export class LeaderboardTelegramProcessor {
           }
         : null
     });
-    const sent = await this.client.sendPhoto(token, integration.channelId, png, {
-      filename: "competition-winners.png"
-    });
-    await this.prisma.leaderboardTelegramArtifact.upsert({
-      where: {
-        competitionId_artifactType: {
-          competitionId: row.competitionId,
-          artifactType: "WINNERS_PICTURE"
-        }
-      },
-      create: {
-        workspaceId: row.workspaceId,
-        ownerCoadminUserId: row.ownerCoadminUserId,
-        competitionId: row.competitionId,
-        botIntegrationId: integration.id,
-        artifactType: "WINNERS_PICTURE",
-        status: "SENT",
-        chatId: integration.channelId,
-        messageId: String(sent.messageId),
-        sentAt: new Date()
-      },
-      update: {
-        botIntegrationId: integration.id,
-        status: "SENT",
-        chatId: integration.channelId,
-        messageId: String(sent.messageId),
-        sentAt: new Date()
-      }
-    });
-    await this.prisma.leaderboardBotIntegration.update({
-      where: { id: integration.id },
-      data: { lastSuccessfulPostAt: new Date(), lastError: null }
-    });
+    await this.publishArchive(row, integration, "WINNERS_PICTURE", async () =>
+      String((await this.client.sendPhoto(token, integration.channelId!, png, {
+        filename: "competition-winners.png",
+        caption: `${competitionName} · Final results`
+      })).messageId)
+    );
   }
 
   private async processRemoveFinalLeaderboardButtons(

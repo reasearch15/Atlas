@@ -181,7 +181,8 @@ export class LeaderboardTelegramOutboxService {
     const botIntegrationId = integration?.disconnectedAt ? null : (integration?.id ?? null);
     const jobs = [
       { jobType: "POST_PUBLIC_RESULTS" as const, idempotencyKey: `lb:results:${input.ownerCoadminUserId}:${input.competitionId}` },
-      { jobType: "PUBLISH_FINAL_LEADERBOARD" as const, idempotencyKey: `lb:final-board:${input.ownerCoadminUserId}:${input.competitionId}` }
+      { jobType: "PUBLISH_FINAL_LEADERBOARD" as const, idempotencyKey: `lb:final-board:${input.ownerCoadminUserId}:${input.competitionId}` },
+      { jobType: "PUBLISH_WINNERS_PICTURE" as const, idempotencyKey: `lb:winners-picture:${input.ownerCoadminUserId}:${input.competitionId}` }
     ];
     for (const job of jobs) {
       await tx.leaderboardTelegramOutbox.upsert({
@@ -206,45 +207,13 @@ export class LeaderboardTelegramOutboxService {
       where: {
         ownerCoadminUserId,
         competitionId,
-        jobType: { in: ["POST_PUBLIC_RESULTS", "PUBLISH_FINAL_LEADERBOARD"] },
+        jobType: { in: ["POST_PUBLIC_RESULTS", "PUBLISH_FINAL_LEADERBOARD", "PUBLISH_WINNERS_PICTURE"] },
         status: { in: [...PENDING_STATUSES] }
       },
       select: { id: true }
     });
     for (const row of rows) await this.wakeBestEffort(row.id, 0);
     return rows.map((row) => row.id);
-  }
-
-  public async enqueueFinalLeaderboard(
-    workspaceId: string,
-    ownerCoadminUserId: string,
-    competitionId: string
-  ): Promise<string> {
-    return this.upsertJob({
-      workspaceId,
-      ownerCoadminUserId,
-      competitionId,
-      jobType: "PUBLISH_FINAL_LEADERBOARD",
-      idempotencyKey: `lb:final-board:${ownerCoadminUserId}:${competitionId}`,
-      payloadJson: { competitionId },
-      resetTerminal: false
-    });
-  }
-
-  public async enqueueWinnersPicture(
-    workspaceId: string,
-    ownerCoadminUserId: string,
-    competitionId: string
-  ): Promise<string> {
-    return this.upsertJob({
-      workspaceId,
-      ownerCoadminUserId,
-      competitionId,
-      jobType: "PUBLISH_WINNERS_PICTURE",
-      idempotencyKey: `lb:winners-picture:${ownerCoadminUserId}:${competitionId}`,
-      payloadJson: { competitionId },
-      resetTerminal: false
-    });
   }
 
   public async enqueueFirstDepositTransition(

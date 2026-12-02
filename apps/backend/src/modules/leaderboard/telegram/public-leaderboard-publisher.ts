@@ -32,9 +32,9 @@ export type PublicLeaderboardDeliveryAction = "SENT_NEW" | "UPDATED_EXISTING";
  * Public full-board delivery.
  * Always send a NEW photo/message, persist its message_id, then delete the previous canonical board.
  * Never editMessageMedia / editMessageText / editMessageCaption for the living board.
- * Mode aliases (`replace` / `send_new` / `edit_or_create`) all use this same lifecycle.
+ * Archived boards are standalone Telegram messages.
  */
-export type PublicLeaderboardPublishMode = "replace" | "send_new" | "edit_or_create" | "archive";
+export type PublicLeaderboardPublishMode = "replace" | "send_new" | "edit_or_create" | "archive" | "frozen";
 
 export interface PublicLeaderboardTop10Row {
   readonly crmContactId: string;
@@ -56,6 +56,8 @@ export interface PublishPublicLeaderboardResult {
   readonly deliveryFormat: "photo" | "text";
 }
 
+type ArchiveDelivery = (send: () => Promise<string>) => Promise<string>;
+
 export interface PublishPublicLeaderboardInput {
   readonly prisma: PrismaClient;
   readonly client: LeaderboardTelegramClient;
@@ -75,6 +77,7 @@ export interface PublishPublicLeaderboardInput {
   readonly lastPublicTop10Json: unknown;
   readonly mode: PublicLeaderboardPublishMode;
   readonly skipRankAnnouncements: boolean;
+  readonly deliverArchive?: ArchiveDelivery;
   readonly logger?: {
     warn: (obj: unknown, msg?: string) => void;
     info?: (obj: unknown, msg?: string) => void;
@@ -190,8 +193,10 @@ export async function publishPublicLeaderboardSnapshot(
     (input.brandName && input.brandName.trim()) ||
     "SAYU GAMING HUB";
 
-  const caption = formatPublicLeaderboardCaption({ competitionStatus: competition.status });
-  const keyboard = buildPublicLeaderboardKeyboard(input.botUsername, input.playTelegramUsername);
+  const archive = input.mode === "archive" || input.mode === "frozen";
+  const competitionStatus = input.mode === "frozen" ? "FROZEN" : competition.status;
+  const caption = formatPublicLeaderboardCaption({ competitionStatus });
+  const keyboard = archive ? null : buildPublicLeaderboardKeyboard(input.botUsername, input.playTelegramUsername);
 
   const textFallback = formatPublicLeaderboardMessage({
     title: "BIWEEKLY LEADERBOARD",
@@ -223,9 +228,9 @@ export async function publishPublicLeaderboardSnapshot(
       prizePoolCents: competition.prizePoolCents,
       endsAt: competition.endsAt,
       timezone,
-      competitionStatus: competition.status,
+      competitionStatus,
       standings: cardStandings,
-      theme: resolveLeaderboardCardTheme(competition.status, competition.endsAt),
+      theme: resolveLeaderboardCardTheme(competitionStatus, competition.endsAt),
       climbTips
     });
     png = rendered.png;
@@ -258,7 +263,7 @@ export async function publishPublicLeaderboardSnapshot(
       keyboard,
       competitionId: competition.id,
       nextTop10,
-      preservePrevious: input.mode === "archive"
+      archive
     });
     return {
       ...delivered,
@@ -278,7 +283,7 @@ export async function publishPublicLeaderboardSnapshot(
       keyboard,
       competitionId: competition.id,
       nextTop10,
-      preservePrevious: input.mode === "archive"
+      archive
     });
     return {
       ...delivered,
@@ -305,7 +310,8 @@ export async function publishPublicLeaderboardSnapshot(
       text: textFallback,
       keyboard,
       competitionId: competition.id,
-      nextTop10
+      nextTop10,
+      archive
     });
     return {
       ...delivered,
@@ -331,7 +337,8 @@ async function deliverPhotoBoard(input: {
   readonly caption: string;
   readonly keyboard: ReturnType<typeof buildPublicLeaderboardKeyboard>;
   readonly nextTop10: readonly PublicLeaderboardTop10Row[];
-  readonly preservePrevious?: boolean;
+  readonly archive: boolean;
+  readonly deliverArchive?: ArchiveDelivery;
   readonly logger?: PublishPublicLeaderboardInput["logger"];
 }): Promise<{
   messageId: string;
@@ -348,8 +355,8 @@ async function deliverPhotoBoard(input: {
   };
 
   // Always send a brand-new photo so the board appears at the channel bottom with no "edited" label.
-  const sent = await input.client.sendPhoto(input.token, publishChannelId, input.png, mediaOptions);
-  const newMessageId = String(sent.messageId);
+  const send = async () => String((await input.client.sendPhoto(input.token, publishChannelId, input.png, mediaOptions)).messageId);
+  const newMessageId = input.deliverArchive ? await input.deliverArchive(send) : await send();
   input.logger?.info?.(
     {
       ownerCoadminUserId: input.ownerCoadminUserId,
@@ -360,6 +367,10 @@ async function deliverPhotoBoard(input: {
     },
     "[LEADERBOARD_MEDIA_SENT]"
   );
+
+  if (input.archive) {
+    return { messageId: newMessageId, deliveryAction: "SENT_NEW", recoveredFromFailedEdit: false, deletedPreviousMessageId: null };
+  }
 
   const claimed = await persistBoardMeta({
     prisma: input.prisma,
@@ -376,10 +387,10 @@ async function deliverPhotoBoard(input: {
     if (
       previousMessageId &&
       previousMessageId !== newMessageId &&
-      !input.preservePrevious &&
       (await stillCanonical(input.prisma, input.integrationId, newMessageId, publishChannelId))
     ) {
       deletedPreviousMessageId = await deletePreviousBoardSafely({
+        prisma: input.prisma,
         client: input.client,
         token: input.token,
         channelId: publishChannelId,
@@ -426,7 +437,8 @@ async function deliverTextBoard(input: {
   readonly text: string;
   readonly keyboard: ReturnType<typeof buildPublicLeaderboardKeyboard>;
   readonly nextTop10: readonly PublicLeaderboardTop10Row[];
-  readonly preservePrevious?: boolean;
+  readonly archive: boolean;
+  readonly deliverArchive?: ArchiveDelivery;
   readonly logger?: PublishPublicLeaderboardInput["logger"];
 }): Promise<{
   messageId: string;
@@ -437,13 +449,17 @@ async function deliverTextBoard(input: {
   const previousMessageId = input.persistentMessageId;
   const publishChannelId = input.channelId;
 
-  const sent = await input.client.sendMessage(
+  const send = async () => String((await input.client.sendMessage(
     input.token,
     publishChannelId,
     input.text,
     input.keyboard ? { replyMarkup: input.keyboard } : undefined
-  );
-  const newMessageId = String(sent.messageId);
+  )).messageId);
+  const newMessageId = input.deliverArchive ? await input.deliverArchive(send) : await send();
+
+  if (input.archive) {
+    return { messageId: newMessageId, deliveryAction: "SENT_NEW", recoveredFromFailedEdit: false, deletedPreviousMessageId: null };
+  }
 
   const claimed = await persistBoardMeta({
     prisma: input.prisma,
@@ -460,10 +476,10 @@ async function deliverTextBoard(input: {
     if (
       previousMessageId &&
       previousMessageId !== newMessageId &&
-      !input.preservePrevious &&
       (await stillCanonical(input.prisma, input.integrationId, newMessageId, publishChannelId))
     ) {
       deletedPreviousMessageId = await deletePreviousBoardSafely({
+        prisma: input.prisma,
         client: input.client,
         token: input.token,
         channelId: publishChannelId,
@@ -585,6 +601,7 @@ async function stillCanonical(
 }
 
 async function deletePreviousBoardSafely(input: {
+  readonly prisma: PrismaClient;
   readonly client: LeaderboardTelegramClient;
   readonly token: string;
   readonly channelId: string;
@@ -594,6 +611,12 @@ async function deletePreviousBoardSafely(input: {
 }): Promise<string | null> {
   if (input.previousMessageId === input.newMessageId) return null;
   try {
+    // Older releases could place a historical artifact in the live-board slot.
+    const archive = await input.prisma.leaderboardTelegramArtifact.findFirst({
+      where: { chatId: input.channelId, messageId: input.previousMessageId },
+      select: { id: true }
+    });
+    if (archive) return null;
     await input.client.deleteMessage(
       input.token,
       input.channelId,

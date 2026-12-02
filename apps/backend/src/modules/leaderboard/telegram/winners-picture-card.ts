@@ -14,6 +14,7 @@ export interface WinnersPictureWinner {
 
 export interface WinnersPictureInput {
   readonly brandName: string;
+  readonly competitionName?: string;
   readonly startsAt: Date;
   readonly endsAt: Date;
   readonly timezone: string;
@@ -51,6 +52,7 @@ export function buildWinnersPictureSvg(input: WinnersPictureInput): string {
       ? `<text x="540" y="840" text-anchor="middle" fill="#c9b88a" font-family="Arial, Helvetica, sans-serif" font-size="34" font-weight="700">No ranked winners this round.</text>`
       : "";
   const brand = truncate(input.brandName.trim() || "SAYU GAMING HUB", 32).toUpperCase();
+  const name = truncate(input.competitionName?.trim() || "Biweekly Leaderboard", 36);
   const range = formatDateRange(input.startsAt, input.endsAt, input.timezone);
   const pool = formatPrizePoolHero(input.prizePoolCents);
   const bonus = input.bonusWinner
@@ -93,7 +95,8 @@ export function buildWinnersPictureSvg(input: WinnersPictureInput): string {
   <rect x="190" y="330" width="700" height="176" rx="28" fill="#120e08" stroke="url(#gold)" stroke-width="3"/>
   <text x="540" y="386" text-anchor="middle" fill="#c9b88a" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="700" letter-spacing="3">TOTAL PRIZE POOL</text>
   <text x="540" y="468" text-anchor="middle" fill="#ffe9a0" font-family="Arial, Helvetica, sans-serif" font-size="72" font-weight="700">${escapeSvgText(pool)}</text>
-  <text x="540" y="560" text-anchor="middle" fill="#f8fafc" font-family="Arial, Helvetica, sans-serif" font-size="26" font-weight="700">${escapeSvgText(range)}</text>
+  <text x="540" y="555" text-anchor="middle" fill="#ffe9a0" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700">${escapeSvgText(name)}</text>
+  <text x="540" y="605" text-anchor="middle" fill="#f8fafc" font-family="Arial, Helvetica, sans-serif" font-size="26" font-weight="700">${escapeSvgText(range)}</text>
   ${rowSvg}
   ${empty}
   ${bonus}
