@@ -1,3 +1,4 @@
+import { formatCashoutAnnouncement } from "../../cashout-announcements/cashout-announcement.routes";
 import type { LeaderboardTelegramArtifactType, LeaderboardTelegramJobType, Prisma, PrismaClient } from "@prisma/client";
 import {
   decryptSecret,
@@ -6,9 +7,7 @@ import {
 import { AuditService } from "../../audit/audit.service";
 import {
   EngagementService,
-  chicagoDateFromOutboxPayload,
   dailyResultIdFromOutboxPayload,
-  drawIdFromOutboxPayload,
   pollIdFromOutboxPayload,
   thoughtPostIdFromOutboxPayload
 } from "../../engagement/engagement.service";
@@ -115,7 +114,7 @@ export class LeaderboardTelegramProcessor {
 
     const row = await this.prisma.leaderboardTelegramOutbox.findUnique({ where: { id: jobId } });
     if (!row) return;
-    if (row.jobType === "VERIFY_MEMBERSHIP") {
+    if (row.jobType === "VERIFY_MEMBERSHIP" || row.jobType === "RUN_ENGAGEMENT_DAILY_DRAW" || row.jobType === "ANNOUNCE_ENGAGEMENT_DAILY_DRAW") {
       await this.prisma.leaderboardTelegramOutbox.updateMany({
         where: { id: row.id, status: "DISPATCHING" },
         data: { status: "CANCELLED", cancelledAt: new Date() }
@@ -141,6 +140,7 @@ export class LeaderboardTelegramProcessor {
     });
 
     if (!integration || integration.disconnectedAt || integration.workspaceId !== row.workspaceId) {
+      await this.markCashoutDispatchUnavailable(row.jobType, row.payloadJson);
       await this.failPermanent(row.id, integration?.id ?? null, "INTEGRATION_MISSING", "Bot integration missing or disconnected");
       return;
     }
@@ -149,12 +149,16 @@ export class LeaderboardTelegramProcessor {
     try {
       token = decryptSecret(integration.encryptedBotToken as unknown as EncryptedSecret, this.encryptionKey);
     } catch {
+      await this.markCashoutDispatchUnavailable(row.jobType, row.payloadJson);
       await this.failPermanent(row.id, integration.id, "TOKEN_DECRYPT_FAILED", "Stored bot token could not be decrypted");
       return;
     }
 
     try {
       switch (row.jobType) {
+        case "PUBLISH_CASHOUT_ANNOUNCEMENT":
+          await this.publishCashoutAnnouncement(row.payloadJson, integration, token);
+          break;
         case "REFRESH_PUBLIC_LEADERBOARD":
           this.logger?.info(
             {
@@ -236,29 +240,6 @@ export class LeaderboardTelegramProcessor {
           await this.engagement.completeAnnounce(dailyResultId, this.client, token);
           break;
         }
-        case "RUN_ENGAGEMENT_DAILY_DRAW": {
-          const chicagoDate = chicagoDateFromOutboxPayload(row.payloadJson);
-          if (!chicagoDate) {
-            await this.failPermanent(row.id, integration.id, "ENGAGEMENT_DRAW_DATE_MISSING", "Daily draw Chicago date missing");
-            return;
-          }
-          await this.engagement.completeDailyDraw({
-            ownerCoadminUserId: integration.ownerCoadminUserId,
-            chicagoDate,
-            client: this.client,
-            token
-          });
-          break;
-        }
-        case "ANNOUNCE_ENGAGEMENT_DAILY_DRAW": {
-          const drawId = drawIdFromOutboxPayload(row.payloadJson);
-          if (!drawId) {
-            await this.failPermanent(row.id, integration.id, "ENGAGEMENT_DRAW_MISSING", "Daily draw id missing");
-            return;
-          }
-          await this.engagement.completeDailyDrawAnnounce(drawId, this.client, token);
-          break;
-        }
         default:
           await this.failPermanent(row.id, integration.id, "UNKNOWN_JOB_TYPE", `Unknown job type ${row.jobType}`);
           return;
@@ -275,6 +256,100 @@ export class LeaderboardTelegramProcessor {
    * If a scoring mutation dirtied the payload mid-flight, re-arm QUEUED and wake again
    * so the canonical board converges to the latest committed DB state.
    */
+  private async markCashoutDispatchUnavailable(jobType: string, payload: unknown): Promise<void> {
+    if (jobType !== "PUBLISH_CASHOUT_ANNOUNCEMENT" || !payload || typeof payload !== "object") return;
+    const { announcementId, revision } = payload as Record<string, unknown>;
+    if (typeof announcementId !== "string" || typeof revision !== "number") return;
+    const where = { id: announcementId, revision };
+    await this.prisma.cashoutAnnouncement.updateMany({ where: { ...where, status: "pending" }, data: { status: "failed" } });
+    await this.prisma.cashoutAnnouncement.updateMany({ where: { ...where, status: "dispatching" }, data: { status: "unknown" } });
+  }
+
+  private async publishCashoutAnnouncement(
+    payload: unknown,
+    integration: { id: string; channelId: string | null; postingEnabled: boolean },
+    token: string
+  ): Promise<void> {
+    if (!payload || typeof payload !== "object") return;
+    const { announcementId, revision, operation } = payload as Record<string, unknown>;
+    if (typeof announcementId !== "string" || typeof revision !== "number" ||
+        (operation !== "send" && operation !== "edit" && operation !== "remove")) return;
+    const row = await this.prisma.cashoutAnnouncement.findFirst({
+      where: { id: announcementId, revision, integrationId: integration.id }
+    });
+    if (!row) return;
+    const where = { id: row.id, revision };
+    if (row.status === "dispatching") {
+      await this.prisma.cashoutAnnouncement.updateMany({ where: { ...where, status: "dispatching" }, data: { status: "unknown" } });
+      return;
+    }
+    if (row.status !== "pending") return;
+    const settings = await this.prisma.cashoutAnnouncementSettings.findUnique({
+      where: { integrationId_channelId: { integrationId: integration.id, channelId: row.channelId } }
+    });
+    if (!integration.postingEnabled || integration.channelId !== row.channelId ||
+        process.env.PICASSO_PUBLICATION_APPROVED !== "true" ||
+        (operation === "send" && (!row.verifier || !settings?.[row.source === "automatic" ? "automatic" : "manual"]))) {
+      await this.prisma.cashoutAnnouncement.updateMany({ where: { ...where, status: "pending" }, data: { status: "held" } });
+      return;
+    }
+    try {
+      const bot = await this.client.getMe(token);
+      const member = await this.client.getChatMember(token, row.channelId, bot.id);
+      if (member.status !== "creator" && (member.status !== "administrator" ||
+          (operation === "remove" ? !member.canDeleteMessages && !member.canPostMessages : operation === "edit" ? !member.canEditMessages && !member.canPostMessages : !member.canPostMessages))) {
+        await this.prisma.cashoutAnnouncement.updateMany({ where: { ...where, status: "pending" }, data: { status: "failed" } });
+        return;
+      }
+    } catch (error) {
+      if (error instanceof LeaderboardTelegramApiError && error.permanent) {
+        await this.prisma.cashoutAnnouncement.updateMany({ where: { ...where, status: "pending" }, data: { status: "failed" } });
+        return;
+      }
+      throw error;
+    }
+    const [currentIntegration, currentSettings] = await Promise.all([
+      this.prisma.leaderboardBotIntegration.findFirst({
+        where: { id: integration.id, channelId: row.channelId, disconnectedAt: null, postingEnabled: true },
+        select: { id: true }
+      }),
+      this.prisma.cashoutAnnouncementSettings.findUnique({
+        where: { integrationId_channelId: { integrationId: integration.id, channelId: row.channelId } }
+      })
+    ]);
+    if (!currentIntegration || (operation === "send" && !currentSettings?.[row.source === "automatic" ? "automatic" : "manual"])) {
+      await this.prisma.cashoutAnnouncement.updateMany({ where: { ...where, status: "pending" }, data: { status: "held" } });
+      return;
+    }
+    const claim = await this.prisma.cashoutAnnouncement.updateMany({ where: { ...where, status: "pending" }, data: { status: "dispatching" } });
+    if (!claim.count) return;
+    try {
+      let messageId = row.telegramMessageId;
+      const html = formatCashoutAnnouncement(row.gameName, row.amountCents);
+      if (operation === "send") {
+        messageId = String((await this.client.sendMessage(token, row.channelId, html, "HTML")).messageId);
+        if (!/^[1-9]\d*$/.test(messageId)) throw new Error("Unconfirmed Telegram message ID");
+      } else if (operation === "edit") {
+        await this.client.editMessageText(token, row.channelId, Number(messageId), html, "HTML");
+      } else if (!await this.client.deleteMessage(token, row.channelId, Number(messageId))) {
+        throw new Error("Unconfirmed Telegram removal");
+      }
+      await this.prisma.cashoutAnnouncement.updateMany({
+        where: { ...where, status: "dispatching" },
+        data: { status: operation === "remove" ? "removed" : "published", telegramMessageId: messageId,
+          publishedAt: row.publishedAt ?? new Date() }
+      });
+    } catch (error) {
+      const rejected = error instanceof LeaderboardTelegramApiError && error.httpStatus >= 400 && error.httpStatus < 500;
+      const rateLimited = rejected && error.httpStatus === 429;
+      await this.prisma.cashoutAnnouncement.updateMany({
+        where: { ...where, status: "dispatching" },
+        data: { status: rateLimited ? "pending" : rejected ? "failed" : "unknown" }
+      });
+      if (rateLimited) throw error;
+    }
+  }
+
   private async completeOrRequeue(outboxId: string, jobType: string, requeueDepth = 0): Promise<void> {
     const latest = await this.prisma.leaderboardTelegramOutbox.findUnique({ where: { id: outboxId } });
     if (!latest || latest.status !== "DISPATCHING") return;
@@ -1141,14 +1216,14 @@ export class LeaderboardTelegramProcessor {
     const code = apiError
       ? String(apiError.telegramErrorCode ?? apiError.httpStatus)
       : ((error as { code?: string } | null)?.code ?? "TELEGRAM_JOB_FAILED");
-    const message = apiError
+    const message = jobType === "PUBLISH_CASHOUT_ANNOUNCEMENT" ? "Cash-out delivery could not complete" : apiError
       ? apiError.description
       : error instanceof Error
         ? error.message
         : "Telegram job failed";
 
     const permanentPublication = jobType === "POST_PUBLIC_RESULTS" ||
-      jobType === "PUBLISH_FINAL_LEADERBOARD" || jobType === "PUBLISH_WINNERS_PICTURE";
+      jobType === "PUBLISH_FINAL_LEADERBOARD" || jobType === "PUBLISH_WINNERS_PICTURE" || jobType === "PUBLISH_CASHOUT_ANNOUNCEMENT";
     if (permanent || (!permanentPublication && attempt >= MAX_ATTEMPTS)) {
       await this.failPermanent(outboxId, integrationId, truncate(code, 120), truncate(message, 500));
       return;

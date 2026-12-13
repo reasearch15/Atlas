@@ -1,3 +1,4 @@
+import { cashoutAnnouncementRoutes } from "../modules/cashout-announcements/cashout-announcement.routes";
 import Fastify from "fastify";
 import cookie from "@fastify/cookie";
 import cors from "@fastify/cors";
@@ -89,6 +90,7 @@ export async function buildApp(env: Env) {
     app.addContentTypeParser("application/zip", passStream);
     app.addContentTypeParser("application/x-tgsticker", passStream);
 
+    await app.register(cashoutAnnouncementRoutes, { prefix: "/internal/v1/picasso-announcements" });
     await app.register(healthRoutes);
     await app.register(adminAuthRoutes, { prefix: "/api/admin-auth" });
     await app.register(adminDashboardRoutes, { prefix: "/api/admin/dashboard" });

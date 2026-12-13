@@ -446,6 +446,31 @@ export async function leaderboardRoutes(app: FastifyInstance): Promise<void> {
     async (request) => handle(() => service.verifyTelegramChannel(request.user!))
   );
 
+  app.route({
+    method: ["GET", "PATCH"],
+    url: "/telegram-integration/engagement",
+    preHandler: [leaderboardTelegramManageGuard(app)],
+    handler: async (request, reply) => {
+      const user = request.user!;
+      if (!user.workspaceId) return reply.code(403).send({ error: "Workspace required" });
+      const where = { workspaceId: user.workspaceId, ownerCoadminUserId: user.id, disconnectedAt: null };
+      if (request.method === "PATCH") {
+        const body = request.body as { mode?: unknown } | null;
+        if (!body || !["POLL", "THOUGHT", null].includes(body.mode as string | null)) {
+          return reply.code(400).send({ error: "Invalid engagement mode" });
+        }
+        await app.prisma.leaderboardBotIntegration.updateMany({
+          where, data: { engagementContentMode: body.mode as string | null }
+        });
+      }
+      const integration = await app.prisma.leaderboardBotIntegration.findFirst({
+        where, select: { engagementContentMode: true }
+      });
+      if (!integration) return reply.code(404).send({ error: "Channel integration not found" });
+      return { mode: integration.engagementContentMode, effectiveMode: integration.engagementContentMode ?? app.env.ENGAGEMENT_CONTENT_MODE };
+    }
+  });
+
   app.patch(
     "/telegram-integration/posting",
     { preHandler: [leaderboardTelegramManageGuard(app)] },

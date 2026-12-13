@@ -145,6 +145,7 @@ export function createMemoryPrisma() {
           if (where.ownerCoadminUserId && row.ownerCoadminUserId !== where.ownerCoadminUserId) continue;
           if (typeof where.status === "string" && row.status !== where.status) continue;
           if (where.status?.in && !where.status.in.includes(row.status)) continue;
+          if (where.jobType?.in && !where.jobType.in.includes(row.jobType)) continue;
           if (where.updatedAt?.lte) {
             const updated = row.updatedAt ? new Date(row.updatedAt).getTime() : 0;
             if (updated > new Date(where.updatedAt.lte).getTime()) continue;

@@ -35,7 +35,7 @@ async function main(): Promise<void> {
       throw new Error("Leaderboard bot integration not found for owner");
     }
     const token = decryptSecret(integration.encryptedBotToken as unknown as EncryptedSecret, encryptionKey);
-    const service = new EngagementService(prisma);
+    const service = new EngagementService(prisma, undefined, process.env.ENGAGEMENT_CONTENT_MODE === "THOUGHT" ? "THOUGHT" : "POLL");
     const result = await service.replaceLegacyVisiblePoll({
       ownerCoadminUserId,
       client,

@@ -71,6 +71,7 @@ export function LeaderboardCoadminControls() {
   const [payoutNotes, setPayoutNotes] = useState("");
   const [poolReason, setPoolReason] = useState("");
   const [telegram, setTelegram] = useState<LeaderboardTelegramIntegrationDto | null>(null);
+  const [engagement, setEngagement] = useState<{ mode: "POLL" | "THOUGHT" | null; effectiveMode: "POLL" | "THOUGHT" } | null>(null);
   const [botToken, setBotToken] = useState("");
   const [channelRef, setChannelRef] = useState("");
   const [playTelegramUsername, setPlayTelegramUsername] = useState("");
@@ -84,7 +85,7 @@ export function LeaderboardCoadminControls() {
   const refreshCore = useCallback(async (): Promise<void> => {
     setLoading(true);
     try {
-      const [nextSettings, nextHistory, nextCompetition, nextPending, nextEvents, nextReferrals, nextTelegram] =
+      const [nextSettings, nextHistory, nextCompetition, nextPending, nextEvents, nextReferrals, nextTelegram, nextEngagement] =
         await Promise.all([
           api.leaderboardSettings(),
           api.leaderboardPoolRateHistory(),
@@ -92,7 +93,8 @@ export function LeaderboardCoadminControls() {
           api.leaderboardPendingFinalizations(),
           api.leaderboardEvents({ page: eventsPage, pageSize: EVENTS_PAGE_SIZE }),
           api.leaderboardReferrals(),
-          api.leaderboardTelegramIntegration().catch(() => null)
+          api.leaderboardTelegramIntegration().catch(() => null),
+          api.leaderboardEngagementMode().catch(() => null)
         ]);
       setSettings(nextSettings);
       setHistory(nextHistory);
@@ -102,6 +104,7 @@ export function LeaderboardCoadminControls() {
       setEventsTotal(nextEvents.total);
       setReferrals(nextReferrals);
       setTelegram(nextTelegram);
+      setEngagement(nextEngagement);
       setPlayTelegramUsername(nextTelegram?.playTelegramUsername ?? "");
       setError(null);
 
@@ -486,6 +489,30 @@ export function LeaderboardCoadminControls() {
                   {telegram?.postingEnabled ? "Enabled" : "Disabled"}
                 </dd>
               </div>
+              {engagement ? (
+                <div>
+                  <dt className="text-xs text-muted-foreground">Channel engagement</dt>
+                  <dd>
+                    <select
+                      aria-label="Channel engagement"
+                      className="rounded border bg-background px-2 py-1 text-sm"
+                      value={engagement.mode ?? ""}
+                      onChange={async event => {
+                        const value = event.target.value;
+                        try {
+                          setEngagement(await api.leaderboardSetEngagementMode(value === "THOUGHT" || value === "POLL" ? value : null));
+                        } catch {
+                          setError("Channel engagement settings could not be saved.");
+                        }
+                      }}
+                    >
+                      <option value="">Server default ({engagement.effectiveMode === "THOUGHT" ? "Daily Thought" : "Polls"})</option>
+                      <option value="THOUGHT">Daily Thought</option>
+                      <option value="POLL">Native polls</option>
+                    </select>
+                  </dd>
+                </div>
+              ) : null}
               <div>
                 <dt className="text-xs text-muted-foreground">Last error</dt>
                 <dd className="font-medium text-foreground">{telegram?.lastError ?? "—"}</dd>

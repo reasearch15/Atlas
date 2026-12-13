@@ -308,6 +308,7 @@ enum LeaderboardEligibilityVerificationSource {
 }
 
 enum LeaderboardTelegramJobType {
+  PUBLISH_CASHOUT_ANNOUNCEMENT
   REFRESH_PUBLIC_LEADERBOARD
   POST_RANK_ANNOUNCEMENT
   VERIFY_MEMBERSHIP
@@ -1645,6 +1646,7 @@ model LeaderboardBotIntegration {
   engagementPolls               EngagementPoll[]
   engagementDailyResults        EngagementDailyResult[]
   engagementDailyDraws          EngagementDailyDraw[]
+  engagementContentMode         String?                        @map("engagement_content_mode")
   engagementThoughtPosts        EngagementThoughtPost[]
 
   @@index([workspaceId])
@@ -2317,4 +2319,60 @@ model PyeCashInvoice {
   @@unique([workspaceId, idempotencyKey])
   @@index([workspaceId, telegramChatDbId, createdAt], map: "pye_cash_invoices_chat_created_idx")
   @@map("pye_cash_invoices")
+}
+
+model CashoutAnnouncement {
+  id String @id @default(uuid()) @db.Uuid
+  integrationId String @map("integration_id") @db.Uuid
+  workspaceId String @map("workspace_id") @db.Uuid
+  ownerCoadminUserId String @map("owner_coadmin_user_id") @db.Uuid
+  channelId String @map("channel_id")
+  source String
+  payoutKey String? @map("payout_key")
+  eventId String @map("event_id") @db.Uuid
+  inputHash String @map("input_hash")
+  reference String
+  gameId String @map("game_id")
+  gameName String @map("game_name")
+  amountCents Int @map("amount_cents")
+  actor String
+  verifier String?
+  verificationReference String? @map("verification_reference")
+  templateVersion Int @default(1) @map("template_version")
+  status String
+  operation String @default("send")
+  revision Int @default(1)
+  telegramMessageId String? @map("telegram_message_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  publishedAt DateTime? @map("published_at")
+
+  @@unique([integrationId, eventId])
+  @@unique([integrationId, channelId, payoutKey])
+  @@unique([integrationId, channelId, source, reference], map: "cashout_announcements_source_reference_key")
+  @@index([integrationId, channelId, createdAt])
+  @@map("cashout_announcements")
+}
+
+model CashoutAnnouncementSettings {
+  integrationId String @map("integration_id") @db.Uuid
+  channelId String @map("channel_id")
+  automatic Boolean @default(false)
+  automaticSince DateTime? @map("automatic_since")
+  manual Boolean @default(false)
+
+  @@id([integrationId, channelId])
+  @@map("cashout_announcement_settings")
+}
+
+model CashoutAnnouncementAudit {
+  id String @id @default(uuid()) @db.Uuid
+  integrationId String @map("integration_id") @db.Uuid
+  announcementId String? @map("announcement_id") @db.Uuid
+  actor String
+  action String
+  detail Json
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([integrationId, announcementId, createdAt])
+  @@map("cashout_announcement_audit")
 }

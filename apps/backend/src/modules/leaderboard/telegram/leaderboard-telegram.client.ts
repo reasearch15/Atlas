@@ -20,6 +20,9 @@ export interface TelegramChat {
 
 export interface TelegramChatMember {
   readonly status: string;
+  readonly canPostMessages?: boolean;
+  readonly canDeleteMessages?: boolean;
+  readonly canEditMessages?: boolean;
   readonly user: TelegramUser;
 }
 
@@ -651,6 +654,9 @@ function mapChatMember(raw: Record<string, unknown>): TelegramChatMember {
   const userRaw = (raw.user ?? {}) as Record<string, unknown>;
   return {
     status: String(raw.status ?? ""),
+    canPostMessages: raw.can_post_messages === true,
+    canDeleteMessages: raw.can_delete_messages === true,
+    canEditMessages: raw.can_edit_messages === true,
     user: mapUser(userRaw)
   };
 }

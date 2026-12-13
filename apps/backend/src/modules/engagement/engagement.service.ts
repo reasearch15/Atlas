@@ -1,10 +1,7 @@
+import { createCryptoWheelRng, type WheelRng } from "../leaderboard/wheel-rng";
 import { Prisma, type PrismaClient } from "@prisma/client";
-import { FreeplayService } from "../freeplay/freeplay.service";
 import type { LeaderboardTelegramOutboxService } from "../leaderboard/telegram/leaderboard-telegram.outbox";
 import {
-  DAILY_DRAW_PRIZE_CENTS,
-  DRAW_BASE_WEIGHT,
-  DRAW_WINNER_COOLDOWN_DRAWS,
   POLL_DURATION_MS,
   POLL_HEADER_RECENT_THEME_LIMIT,
   POLL_SUPPRESSED_BY_THOUGHT_MODE,
@@ -14,12 +11,7 @@ import {
 import { formatPollHeaderMessage, selectPollHeaderTheme } from "./engagement.poll-header";
 import { selectNativePollMessagesToPrune } from "./engagement.poll-visibility";
 import {
-  addChicagoDays,
   listSlotsInRange,
-  latestDeclarationChicagoDate,
-  declarationAnchorChicagoDates,
-  declarationInstantForChicagoDate,
-  isEligibleEngagementDeclarationDate,
   scoringChicagoDateForInstant
 } from "./engagement.schedule";
 import {
@@ -31,19 +23,6 @@ import {
   nativeCountsFromPollOptions,
   winningOptionIndex
 } from "./engagement.scoring";
-import {
-  candidateDrawWeight,
-  dailyDrawAnnounceOutboxKey,
-  dailyDrawFreeplayIdempotencyKey,
-  dailyDrawOutboxKey,
-  drawReferralWeightAtDeclaration,
-  isDailyDrawEligibleChatMember,
-  isInDailyDrawWinnerCooldown,
-  selectWeightedDailyDrawCandidate,
-  snapshotDailyDrawCandidates,
-  type DailyDrawCandidate
-} from "./engagement.draw";
-import { renderDailyDrawWinnerCard } from "./engagement.draw-card";
 import { shuffleIds, validateQuestionBank, type EngagementQuestionInput } from "./question-bank";
 import { planPollMessageCleanup, type PollCleanupPlan } from "./engagement.poll-cleanup";
 import { classifyThoughtUpserts, type ThoughtUpsertPlan, type ValidatedThought } from "./thought-bank";
@@ -59,14 +38,12 @@ import { selectThoughtMessagesToPrune } from "./thought-visibility";
 import {
   parseVoteCallbackData,
   formatClosedPollMessage,
-  formatDailyDrawCaption,
   EMPTY_INLINE_KEYBOARD
 } from "./engagement.messages";
 import {
   LeaderboardTelegramApiError,
   type LeaderboardTelegramClient
 } from "../leaderboard/telegram/leaderboard-telegram.client";
-import { createCryptoWheelRng, type WheelRng } from "../leaderboard/wheel-rng";
 
 export type EngagementVoteStatus =
   | "recorded"
@@ -86,9 +63,8 @@ export class EngagementService {
   public constructor(
     private readonly prisma: PrismaClient,
     private readonly outbox?: LeaderboardTelegramOutboxService,
-    private readonly freeplay?: FreeplayService,
-    private readonly rng: WheelRng = createCryptoWheelRng(),
-    private readonly contentMode: EngagementContentMode = "POLL"
+    private readonly contentMode: EngagementContentMode = "POLL",
+    private readonly rng: WheelRng = createCryptoWheelRng()
   ) {}
 
   public async importQuestionBank(rows: readonly EngagementQuestionInput[]): Promise<{ upserted: number }> {
@@ -135,18 +111,23 @@ export class EngagementService {
     const integrations = await this.prisma.leaderboardBotIntegration.findMany({
       where: { disconnectedAt: null, postingEnabled: true, channelId: { not: null } }
     });
+    const failures: unknown[] = [];
     for (const integration of integrations) {
-      if (this.contentMode === "THOUGHT") {
-        await this.suppressUnsentPolls(integration.id);
-        await this.ensureThoughtSlots(integration, now);
-        await this.enqueueDueThoughts(integration, now);
-      } else {
-        await this.ensureSlots(integration, now);
-        await this.enqueueDuePosts(integration, now);
+      try {
+        await this.closeDuePolls(integration, now);
+        if ((integration.engagementContentMode ?? this.contentMode) === "THOUGHT") {
+          await this.suppressUnsentPolls(integration.id);
+          await this.ensureThoughtSlots(integration, now);
+          await this.enqueueDueThoughts(integration, now);
+        } else {
+          await this.ensureSlots(integration, now);
+          await this.enqueueDuePosts(integration, now);
+        }
+      } catch (error) {
+        failures.push(error);
       }
-      await this.closeDuePolls(integration, now);
-      await this.enqueueDueDailyDraw(integration, now);
     }
+    if (failures.length) throw new AggregateError(failures, "One or more channel engagement sweeps failed.");
   }
 
   public async voteFromCallback(input: {
@@ -243,6 +224,10 @@ export class EngagementService {
     });
     if (!integration?.channelId || integration.disconnectedAt || !integration.postingEnabled) {
       throw new Error("Integration not ready for engagement polls");
+    }
+
+    if ((integration.engagementContentMode ?? this.contentMode) === "THOUGHT") {
+      throw new Error("Native polls are retired for this integration.");
     }
 
     const existingNative = await this.prisma.engagementPoll.findFirst({
@@ -352,7 +337,10 @@ export class EngagementService {
   ): Promise<void> {
     const poll = await this.prisma.engagementPoll.findUnique({ where: { id: pollId } });
     if (!poll) return;
-    if (this.contentMode === "THOUGHT" && !poll.telegramMessageId) {
+    const integration = await this.prisma.leaderboardBotIntegration.findUnique({
+      where: { id: poll.botIntegrationId }, select: { engagementContentMode: true }
+    });
+    if ((integration?.engagementContentMode ?? this.contentMode) === "THOUGHT" && !poll.telegramMessageId) {
       await this.prisma.engagementPoll.updateMany({
         where: { id: pollId, telegramMessageId: null, status: { in: ["SCHEDULED", "POSTING"] } },
         data: { status: "SCHEDULED", lastError: POLL_SUPPRESSED_BY_THOUGHT_MODE }
@@ -609,177 +597,6 @@ export class EngagementService {
     _token: string
   ): Promise<void> {
     // Old poll-ranking Top 3 $5/$2/$1 declaration stays disabled.
-  }
-
-  public async completeDailyDraw(input: {
-    readonly ownerCoadminUserId: string;
-    readonly chicagoDate: string;
-    readonly client: LeaderboardTelegramClient;
-    readonly token: string;
-    readonly now?: Date;
-  }): Promise<void> {
-    const now = input.now ?? new Date();
-    const declareAt = declarationInstantForChicagoDate(input.chicagoDate);
-    if (now.getTime() < declareAt.getTime()) return;
-    const integration = await this.prisma.leaderboardBotIntegration.findUnique({
-      where: { ownerCoadminUserId: input.ownerCoadminUserId }
-    });
-    if (!integration || integration.disconnectedAt || !integration.channelId || !integration.postingEnabled) {
-      return;
-    }
-    const anchors = await this.declarationAnchorDates(integration.ownerCoadminUserId);
-    if (!isEligibleEngagementDeclarationDate(input.chicagoDate, anchors)) {
-      return;
-    }
-    const existing = await this.prisma.engagementDailyDraw.findUnique({
-      where: {
-        ownerCoadminUserId_chicagoDate: {
-          ownerCoadminUserId: integration.ownerCoadminUserId,
-          chicagoDate: input.chicagoDate
-        }
-      }
-    });
-    if (existing) {
-      await this.ensureDailyDrawClaimAndAnnounce(existing.id, integration, now);
-      return;
-    }
-    const candidates = await this.loadDailyDrawCandidates(integration, input.client, input.token, input.chicagoDate, declareAt);
-    const snapshot = snapshotDailyDrawCandidates(candidates);
-    const totalWeight = candidates.reduce((sum, row) => sum + row.totalWeight, 0);
-    if (candidates.length === 0 || totalWeight <= 0) {
-      try {
-        await this.prisma.engagementDailyDraw.create({
-          data: {
-            workspaceId: integration.workspaceId,
-            ownerCoadminUserId: integration.ownerCoadminUserId,
-            botIntegrationId: integration.id,
-            chicagoDate: input.chicagoDate,
-            status: "NO_ELIGIBLE",
-            candidateCount: 0,
-            totalWeight: 0,
-            snapshotJson: snapshot as unknown as Prisma.InputJsonValue,
-            channelId: integration.channelId,
-            drawnAt: now
-          }
-        });
-      } catch (error) {
-        if (!isUniqueViolation(error)) throw error;
-      }
-      return;
-    }
-    const picked = selectWeightedDailyDrawCandidate(candidates, this.rng);
-    const winner = picked.selected;
-    const grants = this.freeplay ?? new FreeplayService({ prisma: this.prisma });
-    let drawId: string | null = null;
-    try {
-      drawId = await this.prisma.$transaction(async (tx) => {
-        const created = await tx.engagementDailyDraw.create({
-          data: {
-            workspaceId: integration.workspaceId,
-            ownerCoadminUserId: integration.ownerCoadminUserId,
-            botIntegrationId: integration.id,
-            chicagoDate: input.chicagoDate,
-            status: "DRAWN",
-            winnerCrmContactId: winner.crmContactId,
-            winnerTelegramUserId: winner.telegramUserId,
-            winnerBaseWeight: winner.baseWeight,
-            winnerReferralWeight: winner.referralWeight,
-            winnerTotalWeight: winner.totalWeight,
-            winnerActiveReferralCount: winner.activeReferralCount,
-            candidateCount: candidates.length,
-            totalWeight: picked.totalWeight,
-            randomPick: picked.pick,
-            snapshotJson: snapshot as unknown as Prisma.InputJsonValue,
-            channelId: integration.channelId,
-            drawnAt: now
-          }
-        });
-        const granted = await grants.grantEngagementClaim({
-          workspaceId: integration.workspaceId,
-          ownerCoadminUserId: integration.ownerCoadminUserId,
-          crmContactId: winner.crmContactId,
-          amountCents: DAILY_DRAW_PRIZE_CENTS,
-          idempotencyKey: dailyDrawFreeplayIdempotencyKey(integration.ownerCoadminUserId, input.chicagoDate),
-          source: "ENGAGEMENT_DAILY_DRAW",
-          tx
-        });
-        await tx.engagementDailyDraw.update({
-          where: { id: created.id },
-          data: { freeplayClaimId: granted.claimId }
-        });
-        return created.id;
-      });
-    } catch (error) {
-      if (!isUniqueViolation(error)) throw error;
-      const raced = await this.prisma.engagementDailyDraw.findUnique({
-        where: {
-          ownerCoadminUserId_chicagoDate: {
-            ownerCoadminUserId: integration.ownerCoadminUserId,
-            chicagoDate: input.chicagoDate
-          }
-        }
-      });
-      drawId = raced?.id ?? null;
-    }
-    if (!drawId) return;
-    await this.ensureDailyDrawClaimAndAnnounce(drawId, integration, now);
-  }
-
-  public async completeDailyDrawAnnounce(
-    drawId: string,
-    client: LeaderboardTelegramClient,
-    token: string
-  ): Promise<void> {
-    const draw = await this.prisma.engagementDailyDraw.findUnique({
-      where: { id: drawId },
-      include: { winnerContact: true }
-    });
-    if (!draw || draw.telegramMessageId || !draw.channelId || !draw.winnerCrmContactId) {
-      if (draw?.telegramMessageId && draw.status === "DRAWN") {
-        await this.prisma.engagementDailyDraw.updateMany({
-          where: { id: drawId, status: "DRAWN" },
-          data: { status: "ANNOUNCED", announcedAt: draw.announcedAt ?? new Date() }
-        });
-      }
-      return;
-    }
-    if (!draw.freeplayClaimId) {
-      const grants = this.freeplay ?? new FreeplayService({ prisma: this.prisma });
-      const granted = await grants.grantEngagementClaim({
-        workspaceId: draw.workspaceId,
-        ownerCoadminUserId: draw.ownerCoadminUserId,
-        crmContactId: draw.winnerCrmContactId,
-        amountCents: DAILY_DRAW_PRIZE_CENTS,
-        idempotencyKey: dailyDrawFreeplayIdempotencyKey(draw.ownerCoadminUserId, draw.chicagoDate),
-        source: "ENGAGEMENT_DAILY_DRAW"
-      });
-      await this.prisma.engagementDailyDraw.update({
-        where: { id: draw.id },
-        data: { freeplayClaimId: granted.claimId }
-      });
-    }
-    const displayName = draw.winnerContact?.displayName?.trim() || "Player";
-    const photo = await renderDailyDrawWinnerCard({
-      displayName,
-      activeReferralCount: draw.winnerActiveReferralCount ?? 0,
-      referralWeight: draw.winnerReferralWeight ?? 0
-    });
-    const sent = await client.sendPhoto(token, draw.channelId, photo, {
-      caption: formatDailyDrawCaption({
-        displayName,
-        referralWeight: draw.winnerReferralWeight ?? 0,
-        activeReferralCount: draw.winnerActiveReferralCount ?? 0
-      }),
-      filename: "daily-freeplay-winner.png"
-    });
-    await this.prisma.engagementDailyDraw.update({
-      where: { id: drawId },
-      data: { telegramMessageId: String(sent.messageId) }
-    });
-    await this.prisma.engagementDailyDraw.updateMany({
-      where: { id: drawId, status: "DRAWN" },
-      data: { status: "ANNOUNCED", announcedAt: new Date() }
-    });
   }
 
   private async voteTx(
@@ -1210,183 +1027,6 @@ export class EngagementService {
     });
   }
 
-  private async enqueueDueDailyDraw(
-    integration: {
-      id: string;
-      workspaceId: string;
-      ownerCoadminUserId: string;
-      channelId: string | null;
-    },
-    now: Date
-  ): Promise<void> {
-    if (!this.outbox) return;
-    const chicagoDate = latestDeclarationChicagoDate(now);
-    const declareAt = declarationInstantForChicagoDate(chicagoDate);
-    if (now.getTime() < declareAt.getTime()) return;
-    const anchors = await this.declarationAnchorDates(integration.ownerCoadminUserId);
-    if (!isEligibleEngagementDeclarationDate(chicagoDate, anchors)) {
-      return;
-    }
-    const existing = await this.prisma.engagementDailyDraw.findUnique({
-      where: {
-        ownerCoadminUserId_chicagoDate: {
-          ownerCoadminUserId: integration.ownerCoadminUserId,
-          chicagoDate
-        }
-      }
-    });
-    if (existing) {
-      if (existing.winnerCrmContactId && !existing.telegramMessageId) {
-        await this.outbox.enqueueEngagementJob({
-          workspaceId: integration.workspaceId,
-          ownerCoadminUserId: integration.ownerCoadminUserId,
-          jobType: "ANNOUNCE_ENGAGEMENT_DAILY_DRAW",
-          idempotencyKey: dailyDrawAnnounceOutboxKey(integration.ownerCoadminUserId, chicagoDate),
-          payloadJson: { drawId: existing.id, chicagoDate }
-        });
-      }
-      return;
-    }
-    await this.outbox.enqueueEngagementJob({
-      workspaceId: integration.workspaceId,
-      ownerCoadminUserId: integration.ownerCoadminUserId,
-      jobType: "RUN_ENGAGEMENT_DAILY_DRAW",
-      idempotencyKey: dailyDrawOutboxKey(integration.ownerCoadminUserId, chicagoDate),
-      payloadJson: { chicagoDate }
-    });
-  }
-
-  private async ensureDailyDrawClaimAndAnnounce(
-    drawId: string,
-    integration: { workspaceId: string; ownerCoadminUserId: string },
-    now: Date
-  ): Promise<void> {
-    const draw = await this.prisma.engagementDailyDraw.findUnique({ where: { id: drawId } });
-    if (!draw) return;
-    if (draw.winnerCrmContactId && !draw.freeplayClaimId) {
-      const grants = this.freeplay ?? new FreeplayService({ prisma: this.prisma });
-      const granted = await grants.grantEngagementClaim({
-        workspaceId: draw.workspaceId,
-        ownerCoadminUserId: draw.ownerCoadminUserId,
-        crmContactId: draw.winnerCrmContactId,
-        amountCents: DAILY_DRAW_PRIZE_CENTS,
-        idempotencyKey: dailyDrawFreeplayIdempotencyKey(draw.ownerCoadminUserId, draw.chicagoDate),
-        source: "ENGAGEMENT_DAILY_DRAW"
-      });
-      await this.prisma.engagementDailyDraw.update({
-        where: { id: draw.id },
-        data: { freeplayClaimId: granted.claimId }
-      });
-    }
-    if (!this.outbox || !draw.winnerCrmContactId || draw.telegramMessageId) return;
-    await this.outbox.enqueueEngagementJob({
-      workspaceId: integration.workspaceId,
-      ownerCoadminUserId: integration.ownerCoadminUserId,
-      jobType: "ANNOUNCE_ENGAGEMENT_DAILY_DRAW",
-      idempotencyKey: dailyDrawAnnounceOutboxKey(integration.ownerCoadminUserId, draw.chicagoDate),
-      payloadJson: { drawId: draw.id, chicagoDate: draw.chicagoDate, at: now.toISOString() }
-    });
-  }
-
-  private async loadDailyDrawCandidates(
-    integration: {
-      id: string;
-      workspaceId: string;
-      ownerCoadminUserId: string;
-      channelId: string | null;
-    },
-    client: LeaderboardTelegramClient,
-    token: string,
-    chicagoDate: string,
-    declareAt: Date
-  ): Promise<DailyDrawCandidate[]> {
-    if (!integration.channelId) return [];
-    const links = await this.prisma.leaderboardBotPlayerLink.findMany({
-      where: {
-        botIntegrationId: integration.id,
-        ownerCoadminUserId: integration.ownerCoadminUserId
-      },
-      include: { crmContact: true }
-    });
-    const cooldownStart = addChicagoDays(chicagoDate, -DRAW_WINNER_COOLDOWN_DRAWS);
-    const recentWins = await this.prisma.engagementDailyDraw.findMany({
-      where: {
-        ownerCoadminUserId: integration.ownerCoadminUserId,
-        winnerCrmContactId: { not: null },
-        chicagoDate: { gte: cooldownStart, lt: chicagoDate }
-      },
-      select: { winnerCrmContactId: true, chicagoDate: true }
-    });
-    const winsByContact = new Map<string, string[]>();
-    for (const row of recentWins) {
-      if (!row.winnerCrmContactId) continue;
-      const list = winsByContact.get(row.winnerCrmContactId) ?? [];
-      list.push(row.chicagoDate);
-      winsByContact.set(row.winnerCrmContactId, list);
-    }
-    const awards = await this.prisma.referralMilestoneAward.findMany({
-      where: {
-        milestoneCode: "FIRST_10",
-        status: "ACTIVE",
-        awardedAt: { lt: declareAt },
-        referral: { ownerCoadminUserId: integration.ownerCoadminUserId }
-      },
-      include: { referral: true }
-    });
-    const referralWeightByContact = new Map<string, { weight: number; activeCount: number }>();
-    for (const award of awards) {
-      const weight = drawReferralWeightAtDeclaration(award.awardedAt, declareAt);
-      const crmContactId = award.referral.referrerCrmContactId;
-      const current = referralWeightByContact.get(crmContactId) ?? { weight: 0, activeCount: 0 };
-      referralWeightByContact.set(crmContactId, {
-        weight: current.weight + weight,
-        activeCount: current.activeCount + (weight > 0 ? 1 : 0)
-      });
-    }
-    const candidates: DailyDrawCandidate[] = [];
-    for (const link of links) {
-      if (isInDailyDrawWinnerCooldown(winsByContact.get(link.crmContactId) ?? [], chicagoDate)) {
-        continue;
-      }
-      let member;
-      try {
-        member = await client.getChatMember(token, integration.channelId, link.telegramUserId);
-      } catch {
-        continue;
-      }
-      if (!isDailyDrawEligibleChatMember(member)) continue;
-      const referral = referralWeightByContact.get(link.crmContactId) ?? { weight: 0, activeCount: 0 };
-      candidates.push({
-        crmContactId: link.crmContactId,
-        telegramUserId: link.telegramUserId,
-        displayName: link.crmContact.displayName,
-        baseWeight: DRAW_BASE_WEIGHT,
-        referralWeight: referral.weight,
-        totalWeight: candidateDrawWeight(referral.weight),
-        activeReferralCount: referral.activeCount
-      });
-    }
-    return candidates;
-  }
-
-  private async declarationAnchorDates(ownerCoadminUserId: string): Promise<readonly string[]> {
-    const earliestPoll = await this.prisma.engagementPoll.findFirst({
-      where: { ownerCoadminUserId },
-      orderBy: { chicagoDate: "asc" },
-      select: { chicagoDate: true }
-    });
-    if (earliestPoll) return [earliestPoll.chicagoDate];
-    const earliestThought = await this.prisma.engagementThoughtPost.findFirst({
-      where: { ownerCoadminUserId, status: "POSTED" },
-      orderBy: { chicagoDate: "asc" },
-      select: { chicagoDate: true }
-    });
-    return declarationAnchorChicagoDates({
-      pollChicagoDates: [],
-      postedThoughtChicagoDates: earliestThought ? [earliestThought.chicagoDate] : []
-    });
-  }
-
   private async suppressUnsentPolls(botIntegrationId: string): Promise<void> {
     await this.prisma.engagementPoll.updateMany({
       where: {
@@ -1728,45 +1368,55 @@ export class EngagementService {
   }
 
   public async planPollChannelCleanup(ownerCoadminUserId: string): Promise<PollCleanupPlan & { readonly ownerCoadminUserId: string }> {
-    const integration = await this.prisma.leaderboardBotIntegration.findUnique({
-      where: { ownerCoadminUserId }
-    });
+    const integration = await this.prisma.leaderboardBotIntegration.findUnique({ where: { ownerCoadminUserId } });
+    if (!integration?.channelId || integration.disconnectedAt) {
+      return { ownerCoadminUserId, deleteMessages: [], skipped: [] };
+    }
     const polls = await this.prisma.engagementPoll.findMany({
-      where: { ownerCoadminUserId },
-      select: {
-        id: true,
-        ownerCoadminUserId: true,
-        botIntegrationId: true,
-        channelId: true,
-        telegramHeaderMessageId: true,
-        telegramMessageId: true,
-        headerChannelDeletedAt: true,
-        pollChannelDeletedAt: true
+      where: {
+        ownerCoadminUserId, botIntegrationId: integration.id, channelId: integration.channelId,
+        telegramPollId: { not: null },
+        OR: [{ telegramMessageId: { not: null }, pollChannelDeletedAt: null },
+          { telegramHeaderMessageId: { not: null }, headerChannelDeletedAt: null }]
       }
     });
-    const plan = planPollMessageCleanup(
-      polls.map((poll) => ({
-        ...poll,
-        integrationChannelId: integration?.channelId ?? null,
-        integrationDisconnectedAt: integration?.disconnectedAt ?? null
-      }))
-    );
-    return { ownerCoadminUserId, ...plan };
+    const eligible = [];
+    const skipped: { pollId: string; reason: string }[] = [];
+    const oldest = Date.now() - (48 * 60 - 1) * 60_000;
+    for (const poll of polls) {
+      if (poll.status !== "SETTLED" || !poll.closeEditedAt) {
+        skipped.push({ pollId: poll.id, reason: "Native poll closure has not been confirmed" });
+      } else if (!poll.postedAt || poll.postedAt.getTime() <= oldest) {
+        skipped.push({ pollId: poll.id, reason: "Outside the safe Bot API deletion window" });
+      } else {
+        eligible.push({ ...poll, integrationChannelId: integration.channelId, integrationDisconnectedAt: null });
+      }
+    }
+    const plan = planPollMessageCleanup(eligible);
+    return { ownerCoadminUserId, deleteMessages: plan.deleteMessages, skipped: [...skipped, ...plan.skipped] };
   }
 
   public async executePollChannelCleanup(input: {
     readonly ownerCoadminUserId: string;
+    readonly channelId: string;
+    readonly approvedMessageIds: readonly string[];
     readonly client: LeaderboardTelegramClient;
     readonly token: string;
-    readonly confirmed: boolean;
   }): Promise<{ readonly deleted: number; readonly failed: number }> {
-    if (!input.confirmed) {
-      throw new Error("Poll channel cleanup requires confirmed: true");
-    }
     const plan = await this.planPollChannelCleanup(input.ownerCoadminUserId);
+    const approved = new Set(input.approvedMessageIds);
+    const messages = plan.deleteMessages.filter(message => message.channelId === input.channelId && approved.has(message.messageId));
+    if (!approved.size || new Set(messages.map(message => message.messageId)).size !== approved.size) {
+      throw new Error("Approved message IDs no longer match the eligible cleanup manifest.");
+    }
+    const bot = await input.client.getMe(input.token);
+    const member = await input.client.getChatMember(input.token, input.channelId, bot.id);
+    if (member.status !== "creator" && (member.status !== "administrator" || !member.canDeleteMessages)) {
+      throw new Error("The channel bot lacks message deletion rights.");
+    }
     let deleted = 0;
     let failed = 0;
-    for (const message of plan.deleteMessages) {
+    for (const message of messages) {
       const ok = await this.deleteChannelMessageBestEffort(
         input.client,
         input.token,
@@ -1816,18 +1466,6 @@ export function thoughtPostIdFromOutboxPayload(payload: unknown): string | null 
 export function dailyResultIdFromOutboxPayload(payload: unknown): string | null {
   if (!payload || typeof payload !== "object") return null;
   const id = (payload as { dailyResultId?: unknown }).dailyResultId;
-  return typeof id === "string" ? id : null;
-}
-
-export function chicagoDateFromOutboxPayload(payload: unknown): string | null {
-  if (!payload || typeof payload !== "object") return null;
-  const chicagoDate = (payload as { chicagoDate?: unknown }).chicagoDate;
-  return typeof chicagoDate === "string" ? chicagoDate : null;
-}
-
-export function drawIdFromOutboxPayload(payload: unknown): string | null {
-  if (!payload || typeof payload !== "object") return null;
-  const id = (payload as { drawId?: unknown }).drawId;
   return typeof id === "string" ? id : null;
 }
 

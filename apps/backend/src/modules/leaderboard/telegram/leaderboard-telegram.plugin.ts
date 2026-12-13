@@ -40,8 +40,6 @@ export const leaderboardTelegramPlugin = fp(async (app) => {
   const engagement = new EngagementService(
     app.prisma,
     outbox,
-    undefined,
-    undefined,
     app.env.ENGAGEMENT_CONTENT_MODE
   );
   let processor: LeaderboardTelegramProcessor;

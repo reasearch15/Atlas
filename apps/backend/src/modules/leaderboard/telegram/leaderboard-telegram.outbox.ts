@@ -374,6 +374,13 @@ export class LeaderboardTelegramOutboxService {
   public async resumePending(limit = 100): Promise<number> {
     const now = new Date();
     const staleBefore = new Date(now.getTime() - STALE_DISPATCHING_MS);
+    await this.prisma.leaderboardTelegramOutbox.updateMany({
+      where: {
+        jobType: { in: ["RUN_ENGAGEMENT_DAILY_DRAW", "ANNOUNCE_ENGAGEMENT_DAILY_DRAW"] },
+        status: { in: ["QUEUED", "RETRY_SCHEDULED", "DISPATCHING"] }
+      },
+      data: { status: "CANCELLED", cancelledAt: now, nextAttemptAt: null }
+    });
     // Reclaim crashed DISPATCHING claims so maintenance can wake them again.
     await this.prisma.leaderboardTelegramOutbox.updateMany({
       where: {
@@ -421,6 +428,9 @@ export class LeaderboardTelegramOutboxService {
     readonly payloadJson: Record<string, unknown>;
     readonly resetTerminal?: boolean;
   }): Promise<string> {
+    if (input.jobType === "RUN_ENGAGEMENT_DAILY_DRAW" || input.jobType === "ANNOUNCE_ENGAGEMENT_DAILY_DRAW") {
+      throw new Error("Engagement Daily Freeplay is retired.");
+    }
     return this.upsertJob({
       workspaceId: input.workspaceId,
       ownerCoadminUserId: input.ownerCoadminUserId,

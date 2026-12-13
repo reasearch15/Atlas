@@ -6,7 +6,7 @@
  *   pnpm --filter @atlas/backend engagement:cleanup-poll-messages -- --owner <coadmin-user-id>
  *
  * Live deletion requires a separate approval and the --execute flag:
- *   pnpm --filter @atlas/backend engagement:cleanup-poll-messages -- --owner <uuid> --execute
+ *   pnpm --filter @atlas/backend engagement:cleanup-poll-messages -- --owner <uuid> --channel <chat-id> --message-ids <id,id> --execute
  */
 import { PrismaClient } from "@prisma/client";
 import { decryptSecret, type EncryptedSecret } from "@atlas/shared/session-encryption";
@@ -38,6 +38,11 @@ async function main(): Promise<void> {
       console.log("Dry run only. No Telegram messages were deleted.");
       return;
     }
+    const channelId = readArg("--channel");
+    const approvedMessageIds = readArg("--message-ids")?.split(",") ?? [];
+    if (!channelId || !approvedMessageIds.length || approvedMessageIds.some(id => !/^[1-9]\d{0,12}$/.test(id))) {
+      throw new Error("Execution requires the approved channel and exact comma-separated message IDs.");
+    }
     const encryptionKey = process.env.TELEGRAM_SESSION_ENCRYPTION_KEY;
     if (!encryptionKey) throw new Error("TELEGRAM_SESSION_ENCRYPTION_KEY is required");
     const integration = await prisma.leaderboardBotIntegration.findUnique({
@@ -47,9 +52,10 @@ async function main(): Promise<void> {
     const token = decryptSecret(integration.encryptedBotToken as unknown as EncryptedSecret, encryptionKey);
     const result = await service.executePollChannelCleanup({
       ownerCoadminUserId,
+      channelId,
+      approvedMessageIds,
       client: new HttpLeaderboardTelegramClient(),
-      token,
-      confirmed: true
+      token
     });
     console.log(JSON.stringify(result, null, 2));
   } finally {

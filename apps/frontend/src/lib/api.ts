@@ -785,6 +785,14 @@ export const api = {
       { method: "POST", body: JSON.stringify(body) }
     ),
 
+  leaderboardEngagementMode: () =>
+    apiRequest<{ mode: "POLL" | "THOUGHT" | null; effectiveMode: "POLL" | "THOUGHT" }>("/api/leaderboard/telegram-integration/engagement"),
+
+  leaderboardSetEngagementMode: (mode: "POLL" | "THOUGHT" | null) =>
+    apiRequest<{ mode: "POLL" | "THOUGHT" | null; effectiveMode: "POLL" | "THOUGHT" }>("/api/leaderboard/telegram-integration/engagement", {
+      method: "PATCH", body: JSON.stringify({ mode })
+    }),
+
   leaderboardTelegramIntegration: () =>
     apiRequest<LeaderboardTelegramIntegrationDto>("/api/leaderboard/telegram-integration"),
 
