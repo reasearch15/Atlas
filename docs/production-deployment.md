@@ -156,3 +156,14 @@ These scripts live under `apps/backend/scripts/` and resolve `@prisma/client`, `
 - Changing `TELEGRAM_SESSION_ENCRYPTION_KEY` during migration
 - Deploying with `ENABLE_DEV_FIXTURES=true`
 - Committing real `.env` files or dumps
+
+### Cash-out announcement monitoring
+
+Install and enable the `atlas-cashout-announcement-health.timer` and its
+matching service on the production host after both applications support the
+private health endpoints. The timer runs once a minute. Inspect results with
+`journalctl -u atlas-cashout-announcement-health.service`. An unhealthy probe
+returns a failed systemd service status and logs sanitized counts for relay
+retries, failed or stuck deliveries, and uncertain sends. A queue item becomes
+stuck after two minutes past its due time. Reconcile uncertain sends in Picasso
+before retrying. The check does not send, replay, or modify announcements.

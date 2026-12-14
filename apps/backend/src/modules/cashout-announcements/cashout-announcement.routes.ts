@@ -155,6 +155,28 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
     };
   });
 
+  app.get("/delivery-health", async (_req, reply) => {
+    const scope = await integration();
+    if (!scope) return reply.code(503).send({ error: "Announcement destination unavailable" });
+    const worker = app.leaderboardTelegramWorker;
+    const workerReady = worker?.isRunning() && !worker.isPaused() && (await worker.client).status === "ready";
+    const cutoff = new Date(Date.now() - 120_000);
+    const [counts] = await app.prisma.$queryRaw<Array<{ failed: number; unknown: number; stuck: number }>>`
+      SELECT count(*) FILTER (WHERE a.status = 'failed')::int AS failed,
+             count(*) FILTER (WHERE a.status = 'unknown')::int AS unknown,
+             count(*) FILTER (WHERE
+               (a.status = 'pending' AND a.created_at <= ${cutoff}
+                 AND (q.id IS NULL OR q.status NOT IN ('QUEUED', 'RETRY_SCHEDULED', 'DISPATCHING')))
+               OR (q.status = 'DISPATCHING' AND q.updated_at <= ${cutoff})
+               OR (q.status IN ('QUEUED', 'RETRY_SCHEDULED') AND COALESCE(q.next_attempt_at, q.created_at) <= ${cutoff})
+             )::int AS stuck
+      FROM cashout_announcements a
+      LEFT JOIN leaderboard_telegram_outbox q ON q.idempotency_key = concat('cashout:', a.id, ':', a.revision)
+      WHERE a.integration_id = ${scope.id}::uuid AND a.channel_id = ${scope.channelId}
+    `;
+    return { workerReady: Boolean(workerReady), ...counts };
+  });
+
   app.get("/permissions", async (_req, reply) => {
     const scope = await integration();
     if (!scope) return reply.code(503).send({ error: "Announcement destination unavailable" });

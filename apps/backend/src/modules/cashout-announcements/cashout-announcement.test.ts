@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import Fastify from "fastify";
+import Fastify, { type FastifyInstance } from "fastify";
 import { encryptSecret } from "@atlas/shared/session-encryption";
 import { LeaderboardTelegramOutboxService } from "../leaderboard/telegram/leaderboard-telegram.outbox";
 import { LeaderboardTelegramProcessor } from "../leaderboard/telegram/leaderboard-telegram.processor";
@@ -59,6 +59,12 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
     const dispatchOutbox = new LeaderboardTelegramOutboxService(prisma, sendWake);
     app.decorate("prisma", prisma);
     app.decorate("leaderboardTelegramOutbox", dispatchOutbox);
+    let workerRunning = true;
+    app.decorate("leaderboardTelegramWorker", {
+      isRunning: () => workerRunning,
+      isPaused: () => false,
+      client: Promise.resolve({ status: "ready" })
+    } as unknown as FastifyInstance["leaderboardTelegramWorker"]);
     await app.register(cashoutAnnouncementRoutes);
     const call = (url: string, payload: object) => app.inject({ method: "POST", url, headers, payload });
     const base = { gameId: "juwa", gameName: "Juwa", amountCents: 505, actor: "staff-a", completed: true };
@@ -145,15 +151,23 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
     const retry = await prisma.leaderboardTelegramOutbox.findUniqueOrThrow({ where: { id: manualJob.id } });
     expect(retry.status).toBe("RETRY_SCHEDULED");
     expect(retry.nextAttemptAt!.getTime() - Date.now()).toBeGreaterThan(110_000);
+    const deliveryHealth = async () => (await app.inject({ method: "GET", url: "/delivery-health", headers })).json();
+    expect((await app.inject({ method: "GET", url: "/delivery-health" })).statusCode).toBe(403);
+    expect(await deliveryHealth()).toMatchObject({ workerReady: true, failed: 0, unknown: 0, stuck: 0 });
+    workerRunning = false;
+    expect(await deliveryHealth()).toMatchObject({ workerReady: false });
+    workerRunning = true;
     const wakesBeforeDelayedReplay = sendWake.mock.calls.length;
     expect((await call("/events", direct)).json().id).toBe(queued.id);
     expect(sendWake).toHaveBeenCalledTimes(wakesBeforeDelayedReplay);
     await prisma.leaderboardTelegramOutbox.update({ where: { id: manualJob.id }, data: { nextAttemptAt: new Date(0) } });
+    expect(await deliveryHealth()).toMatchObject({ stuck: 1 });
     await processor.processJob(manualJob.id);
     await processor.processJob(manualJob.id);
     expect(sendMessage).toHaveBeenCalledTimes(3);
     expect(sendMessage.mock.calls[2]?.[2]).toBe(formatCashoutAnnouncement("YOLO", 505));
     expect((await prisma.cashoutAnnouncement.findUniqueOrThrow({ where: { id: queued.id } })).status).toBe("unknown");
+    expect(await deliveryHealth()).toMatchObject({ unknown: 1 });
     const directAction = (payload: object) => call("/" + queued.id + "/actions", payload);
     expect((await directAction({ actor: "staff-a", command: "retry", reason: "would duplicate an uncertain send" })).statusCode).toBe(409);
     expect((await directAction({ actor: "staff-a", command: "reconcile", reason: "located send in test channel", messageId: "21" })).statusCode).toBe(200);

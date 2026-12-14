@@ -24,6 +24,10 @@ export function startLeaderboardTelegramWorker(app: FastifyInstance): Worker {
     }
   );
 
+  worker.on("error", () => {
+    app.log.error("Leaderboard Telegram delivery worker connection error");
+  });
+
   worker.on("failed", (job, error) => {
     app.log.warn(
       { jobId: job?.id, outboxId: job?.data?.outboxId, error: error.message },

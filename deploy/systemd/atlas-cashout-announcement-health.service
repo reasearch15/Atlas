@@ -1,0 +1,13 @@
+[Unit]
+Description=Check Picasso cash-out relay and Atlas Telegram delivery health
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=atlas
+Group=atlas
+EnvironmentFile=/opt/atlas/shared/.env
+ExecStart=/usr/bin/node /opt/atlas/current/scripts/cashout-announcement-health.mjs
+TimeoutStartSec=15
+NoNewPrivileges=true
+PrivateTmp=true

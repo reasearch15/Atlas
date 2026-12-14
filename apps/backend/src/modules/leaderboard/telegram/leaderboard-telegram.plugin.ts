@@ -14,6 +14,7 @@ import { EngagementService, runEngagementSweepSafely } from "../../engagement/en
 
 declare module "fastify" {
   interface FastifyInstance {
+    leaderboardTelegramWorker: ReturnType<typeof startLeaderboardTelegramWorker>;
     leaderboardTelegramOutbox: LeaderboardTelegramOutboxService;
     leaderboardTelegramIntegration: LeaderboardTelegramIntegrationService;
     leaderboardTelegramProcessor: LeaderboardTelegramProcessor;
@@ -78,7 +79,7 @@ export const leaderboardTelegramPlugin = fp(async (app) => {
   app.decorate("leaderboardTelegramProcessor", processor);
   app.decorate("leaderboardBotUpdateHandler", botUpdateHandler);
 
-  startLeaderboardTelegramWorker(app);
+  app.decorate("leaderboardTelegramWorker", startLeaderboardTelegramWorker(app));
 
   setTimeout(() => {
     void resumeLeaderboardTelegramOutboxSafely(outbox, app.log);
