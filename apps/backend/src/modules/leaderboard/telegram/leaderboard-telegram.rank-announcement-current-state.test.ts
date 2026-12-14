@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { encryptSecret } from "@atlas/shared/session-encryption";
 import {
   createFakeLeaderboardTelegramClient,
@@ -127,6 +127,18 @@ function sentTexts(tgState: FakeLeaderboardTelegramState) {
 }
 
 describe("current-state rank announcements", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([true, false])("cancels queued channel rank messages only for the configured integration (%s)", async suppressed => {
+    const { prisma, tgState, outbox, processor } = seedProcessor();
+    vi.stubEnv("ATLAS_SUPPRESS_RANK_ANNOUNCEMENTS_INTEGRATION_ID",
+      suppressed ? prisma._state.integrations[0].id : crypto.randomUUID());
+    addStanding(prisma, player, 100, { name: "John Mccloud" });
+    const id = await enqueueAnnouncement(outbox, { fromRank: null, toRank: 1 });
+    await processor.processJob(id);
+    expect(prisma._state.outbox.find(row => row.id === id)?.status).toBe(suppressed ? "CANCELLED" : "SUCCEEDED");
+    expect(sentTexts(tgState)).toHaveLength(suppressed ? 0 : 1);
+  });
   it("sends current #6 for a queued unranked-to-#10 announcement", async () => {
     const { prisma, tgState, outbox, processor } = seedProcessor();
     ids(5).forEach((id, i) => addStanding(prisma, id, 200 - i * 10));

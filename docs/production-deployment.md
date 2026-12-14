@@ -167,3 +167,10 @@ returns a failed systemd service status and logs sanitized counts for relay
 retries, failed or stuck deliveries, and uncertain sends. A queue item becomes
 stuck after two minutes past its due time. Reconcile uncertain sends in Picasso
 before retrying. The check does not send, replay, or modify announcements.
+
+### Suppress individual public leaderboard movement messages
+
+Set `ATLAS_SUPPRESS_RANK_ANNOUNCEMENTS_INTEGRATION_ID` in the shared Atlas environment
+to the UUID of the Telegram integration that should suppress individual rank movement messages.
+The worker cancels outstanding movement jobs for this integration when they are picked up.
+Leaderboard image updates and private player messages continue normally.

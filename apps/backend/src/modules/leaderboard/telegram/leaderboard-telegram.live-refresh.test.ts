@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { encryptSecret } from "@atlas/shared/session-encryption";
 import {
   createFakeLeaderboardTelegramClient,
@@ -85,6 +85,26 @@ function seedBoard(points: number, poolCents: number) {
 }
 
 describe("immediate live Telegram refresh after scoring", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([true, false])("publishes the photo while scoping channel rank announcements (%s)", async suppressed => {
+    const { prisma, integrationId } = seedBoard(100, 20);
+    prisma._state.integrations[0].lastPublicTop10Json = [
+      { crmContactId: crypto.randomUUID(), rank: 1, displayName: "Former leader", totalPoints: 50 }
+    ];
+    vi.stubEnv("ATLAS_SUPPRESS_RANK_ANNOUNCEMENTS_INTEGRATION_ID", suppressed ? integrationId : crypto.randomUUID());
+    const chat = makeChannel();
+    const client = createFakeLeaderboardTelegramClient({
+      bots: new Map([["tok", { id: 1, isBot: true, firstName: "Bot", username: "atlas_lb_bot" }]]),
+      chats: new Map([[Number(channelId), chat]])
+    });
+    const outbox = new LeaderboardTelegramOutboxService(prisma as never, async () => undefined);
+    const processor = new LeaderboardTelegramProcessor({ prisma: prisma as never, encryptionKey, outbox, client });
+    const refresh = await outbox.enqueueRefresh(workspaceA, ownerA, competitionA);
+    await processor.processJob(refresh);
+    expect(livePublicBoards(chat)).toMatchObject([{ photo: true }]);
+    expect(prisma._state.outbox.filter(row => row.jobType === "POST_RANK_ANNOUNCEMENT")).toHaveLength(suppressed ? 0 : 1);
+  });
   it("mergeRefreshPayload marks dirty and preserves announcement preference", () => {
     const merged = mergeRefreshPayload(
       { competitionId: competitionA, skipRankAnnouncements: false },

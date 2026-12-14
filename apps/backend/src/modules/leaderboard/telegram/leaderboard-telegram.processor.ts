@@ -145,6 +145,14 @@ export class LeaderboardTelegramProcessor {
       return;
     }
 
+    if (row.jobType === "POST_RANK_ANNOUNCEMENT" && suppressChannelRankAnnouncements(integration.id)) {
+      await this.prisma.leaderboardTelegramOutbox.updateMany({
+        where: { id: row.id, status: "DISPATCHING" },
+        data: { status: "CANCELLED", cancelledAt: new Date() }
+      });
+      return;
+    }
+
     let token: string;
     try {
       token = decryptSecret(integration.encryptedBotToken as unknown as EncryptedSecret, this.encryptionKey);
@@ -476,21 +484,24 @@ export class LeaderboardTelegramProcessor {
 
     if (frozen) return;
 
+    const suppressPublic = suppressChannelRankAnnouncements(integration.id);
     for (const event of published.announcements) {
-      await this.outbox.enqueueRankAnnouncement({
-        workspaceId: row.workspaceId,
-        ownerCoadminUserId: row.ownerCoadminUserId,
-        competitionId: row.competitionId,
-        crmContactId: event.crmContactId,
-        fromRank: event.fromRank,
-        toRank: event.toRank,
-        displayName: event.displayName,
-        reason: event.reason,
-        kind: event.kind,
-        ...(event.totalPoints != null ? { totalPoints: event.totalPoints } : {}),
-        ...(event.pointsGained != null ? { pointsGained: event.pointsGained } : {}),
-        ...(event.pointsBehindNext != null ? { pointsBehindNext: event.pointsBehindNext } : {})
-      });
+      if (!suppressPublic) {
+        await this.outbox.enqueueRankAnnouncement({
+          workspaceId: row.workspaceId,
+          ownerCoadminUserId: row.ownerCoadminUserId,
+          competitionId: row.competitionId,
+          crmContactId: event.crmContactId,
+          fromRank: event.fromRank,
+          toRank: event.toRank,
+          displayName: event.displayName,
+          reason: event.reason,
+          kind: event.kind,
+          ...(event.totalPoints != null ? { totalPoints: event.totalPoints } : {}),
+          ...(event.pointsGained != null ? { pointsGained: event.pointsGained } : {}),
+          ...(event.pointsBehindNext != null ? { pointsBehindNext: event.pointsBehindNext } : {})
+        });
+      }
 
       // Personal DMs must never fail the public refresh / scoring path.
       try {
@@ -1305,4 +1316,8 @@ function permanentError(code: string, message: string): Error & { permanent: boo
 
 function truncate(value: string, max: number): string {
   return value.length <= max ? value : value.slice(0, max);
+}
+
+function suppressChannelRankAnnouncements(integrationId: string): boolean {
+  return process.env.ATLAS_SUPPRESS_RANK_ANNOUNCEMENTS_INTEGRATION_ID === integrationId;
 }
