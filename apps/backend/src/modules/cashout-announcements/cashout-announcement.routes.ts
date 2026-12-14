@@ -76,20 +76,29 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
     const row = await app.prisma.$transaction(async tx => {
       const key = { integrationId: scope.id, channelId: scope.channelId };
       const policy = await tx.cashoutAnnouncementSettings.findUnique({ where: { integrationId_channelId: key } });
-      const approved = data.source === "automatic" && process.env.PICASSO_VERIFICATION_STANDARD === "staff-attestation";
-      const publish = approved && scope.postingEnabled && process.env.PICASSO_PUBLICATION_APPROVED === "true" &&
-        policy?.automatic && policy.automaticSince && occurredAt && Date.parse(occurredAt) >= policy.automaticSince.getTime();
+      const manual = data.source === "manual";
+      const approved = !manual && process.env.PICASSO_VERIFICATION_STANDARD === "staff-attestation";
+      const eligible = manual ? policy?.manual : approved && policy?.automatic && policy.automaticSince &&
+        occurredAt && Date.parse(occurredAt) >= policy.automaticSince.getTime();
+      const publish = eligible && scope.postingEnabled && process.env.PICASSO_PUBLICATION_APPROVED === "true";
       const row = await tx.cashoutAnnouncement.upsert({
         where: { integrationId_eventId: { integrationId: scope.id, eventId: data.eventId } },
         update: {},
         create: {
           ...data, ...key, inputHash, status: publish ? "pending" : "held",
-          payoutKey: data.source === "automatic" ? data.reference : null,
-          verifier: approved ? "policy:staff-attestation" : null,
-          verificationReference: approved ? data.reference : null,
+          payoutKey: data.reference,
+          verifier: manual ? data.actor : approved ? "policy:staff-attestation" : null,
+          verificationReference: manual || approved ? data.reference : null,
           workspaceId: scope.workspaceId, ownerCoadminUserId: scope.ownerCoadminUserId
         }
       });
+      if (manual && row.inputHash === inputHash) {
+        await tx.cashoutAnnouncementAudit.upsert({
+          where: { id: row.id }, update: {},
+          create: { id: row.id, integrationId: scope.id, announcementId: row.id, actor: data.actor,
+            action: "confirm_completed", detail: { reference: data.reference, amountCents: data.amountCents, gameId: data.gameId } }
+        });
+      }
       if (row.inputHash === inputHash && row.status === "pending" && row.revision === 1) {
         const idempotencyKey = "cashout:" + row.id + ":1";
         await tx.leaderboardTelegramOutbox.upsert({
@@ -197,7 +206,11 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
         const revision = row.revision + 1;
         let update: Prisma.CashoutAnnouncementUpdateManyMutationInput;
         let operation: "send" | "edit" | "remove" | undefined;
-        if (data.command === "verify" && row.status === "held" && data.payoutKey && data.verificationReference && data.actor !== row.actor) {
+        if (data.command === "release" && row.source === "manual" && row.status === "held" && row.operation === "send") {
+          update = { status: "pending", verifier: data.actor, payoutKey: row.payoutKey ?? row.reference,
+            verificationReference: row.verificationReference ?? row.reference };
+          operation = "send";
+        } else if (data.command === "verify" && row.source === "automatic" && row.status === "held" && data.payoutKey && data.verificationReference && data.actor !== row.actor) {
           update = { verifier: data.actor, payoutKey: row.payoutKey ?? data.payoutKey, verificationReference: data.verificationReference };
         } else if (data.command === "reconcile" && row.status === "unknown") {
           update = row.operation === "remove" && !data.messageId ? { status: "removed" } : data.messageId
@@ -213,7 +226,7 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
           update = { status: "pending" };
           operation = row.operation === "remove" ? "remove" : row.telegramMessageId ? "edit" : "send";
         } else {
-          return { code: 409, error: "Action requires a different status or independent payment verification" };
+          return { code: 409, error: "Action requires a different status or a verified payment" };
         }
         if (operation) {
           const policy = await tx.cashoutAnnouncementSettings.findUnique({

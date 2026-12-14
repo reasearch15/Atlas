@@ -19,7 +19,7 @@ it("renders the approved template using exact cents and safe Telegram text", () 
   expect(text.split("\n\n")).toHaveLength(6);
 });
 
-it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("holds unverified payments, deduplicates, and queues eligible automatic payments atomically", async () => {
+it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-confirmed manual payments directly and keeps automatic eligibility independent", async () => {
   const prisma = new PrismaClient({ datasourceUrl: process.env.CASHOUT_INTEGRATION_TEST_DATABASE });
   const app = Fastify();
   const workspace = await prisma.workspace.create({ data: { name: "Cashout test", slug: randomUUID() } });
@@ -52,7 +52,7 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("holds unverifi
     await app.register(cashoutAnnouncementRoutes);
     const call = (url: string, payload: object) => app.inject({ method: "POST", url, headers, payload });
     const base = { gameId: "juwa", gameName: "Juwa", amountCents: 505, actor: "staff-a", completed: true };
-    const manual = { ...base, eventId: randomUUID(), reference: "external:fixture", source: "manual" };
+    const manual = { ...base, eventId: randomUUID(), reference: "picasso:out-7", source: "manual" };
     expect((await app.inject({ method: "POST", url: "/events", payload: manual })).statusCode).toBe(403);
     const held = (await call("/events", manual)).json();
     expect(held.status).toBe("held");
@@ -66,23 +66,31 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("holds unverifi
     vi.stubEnv("PICASSO_ATLAS_INTEGRATION_ID", integration.id);
     vi.stubEnv("PICASSO_ATLAS_CHANNEL_ID", "-100123");
     const action = (payload: object) => call("/" + held.id + "/actions", payload);
-    expect((await action({ actor: "staff-a", command: "verify", reason: "verified in fixture", payoutKey: "external:fixture", verificationReference: "evidence:1" })).statusCode).toBe(409);
-    expect((await action({ actor: "staff-b", command: "verify", reason: "verified in fixture", payoutKey: "picasso:out-7", verificationReference: "evidence:1" })).statusCode).toBe(200);
-    expect((await action({ actor: "staff-b", command: "release", reason: "release fixture" })).statusCode).toBe(409);
+    expect((await action({ actor: "staff-a", command: "release", reason: "operator attempted release while disabled" })).statusCode).toBe(409);
+    expect((await call("/events", { ...manual, eventId: randomUUID(), reference: "invalid reference" })).statusCode).toBe(400);
+    expect((await call("/events", { ...manual, eventId: randomUUID(), completed: false })).statusCode).toBe(400);
     vi.stubEnv("PICASSO_PUBLICATION_APPROVED", "true");
+    expect((await call("/settings", { actor: "staff-a", automatic: false, manual: true })).statusCode).toBe(200);
+    const direct = { ...manual, eventId: randomUUID(), reference: "external:direct", gameId: "yolo", gameName: "YOLO" };
+    const queued = (await call("/events", direct)).json();
+    expect(queued.status).toBe("pending");
+    expect((await call("/events", direct)).json().id).toBe(queued.id);
+    const attestation = await prisma.cashoutAnnouncementAudit.findMany({ where: { announcementId: queued.id } });
+    expect(attestation).toMatchObject([{ action: "confirm_completed", actor: "staff-a" }]);
+    expect((await call("/events", manual)).json().status).toBe("held");
     vi.stubEnv("PICASSO_VERIFICATION_STANDARD", "staff-attestation");
-    expect((await call("/settings", { actor: "staff-b", automatic: true, manual: true })).statusCode).toBe(200);
+    expect((await call("/settings", { actor: "staff-a", automatic: true, manual: true })).statusCode).toBe(200);
     const old = { ...base, eventId: randomUUID(), reference: "picasso:out-6", source: "automatic", occurredAt: "2026-01-01T00:00:00.000Z" };
     expect((await call("/events", old)).json().status).toBe("held");
     const automatic = { ...old, eventId: randomUUID(), reference: "picasso:out-8", occurredAt: new Date().toISOString() };
     expect((await call("/events", automatic)).json().status).toBe("pending");
     expect((await call("/events", automatic)).json().status).toBe("pending");
     expect((await call("/events", { ...automatic, eventId: randomUUID(), reference: "picasso:out-7" })).statusCode).toBe(409);
-    expect((await action({ actor: "staff-b", command: "release", reason: "release fixture" })).statusCode).toBe(200);
-    expect(await prisma.leaderboardTelegramOutbox.count({ where: { workspaceId: workspace.id, jobType: "PUBLISH_CASHOUT_ANNOUNCEMENT" } })).toBe(2);
+    expect((await action({ actor: "staff-a", command: "release", reason: "same admin sends previously held payout" })).statusCode).toBe(200);
+    expect(await prisma.leaderboardTelegramOutbox.count({ where: { workspaceId: workspace.id, jobType: "PUBLISH_CASHOUT_ANNOUNCEMENT" } })).toBe(3);
     const automaticRow = await prisma.cashoutAnnouncement.findFirstOrThrow({ where: { eventId: automatic.eventId } });
     const autoJob = await prisma.leaderboardTelegramOutbox.findUniqueOrThrow({ where: { idempotencyKey: "cashout:" + automaticRow.id + ":1" } });
-    const manualJob = await prisma.leaderboardTelegramOutbox.findUniqueOrThrow({ where: { idempotencyKey: "cashout:" + held.id + ":3" } });
+    const manualJob = await prisma.leaderboardTelegramOutbox.findUniqueOrThrow({ where: { idempotencyKey: "cashout:" + queued.id + ":1" } });
     const sendMessage = vi.fn().mockResolvedValueOnce({ messageId: 20 })
       .mockRejectedValueOnce(new LeaderboardTelegramApiError({ httpStatus: 429, description: "Retry later", retryAfterSeconds: 120, permanent: false }))
       .mockRejectedValueOnce(new Error("Response lost"));
@@ -106,10 +114,12 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("holds unverifi
     await processor.processJob(manualJob.id);
     await processor.processJob(manualJob.id);
     expect(sendMessage).toHaveBeenCalledTimes(3);
-    expect((await prisma.cashoutAnnouncement.findUniqueOrThrow({ where: { id: held.id } })).status).toBe("unknown");
-    expect((await action({ actor: "staff-b", command: "retry", reason: "would duplicate an uncertain send" })).statusCode).toBe(409);
-    expect((await action({ actor: "staff-b", command: "reconcile", reason: "located send in test channel", messageId: "21" })).statusCode).toBe(200);
-    expect((await prisma.cashoutAnnouncement.findUniqueOrThrow({ where: { id: held.id } })).telegramMessageId).toBe("21");
+    expect(sendMessage.mock.calls[2]?.[2]).toBe(formatCashoutAnnouncement("YOLO", 505));
+    expect((await prisma.cashoutAnnouncement.findUniqueOrThrow({ where: { id: queued.id } })).status).toBe("unknown");
+    const directAction = (payload: object) => call("/" + queued.id + "/actions", payload);
+    expect((await directAction({ actor: "staff-a", command: "retry", reason: "would duplicate an uncertain send" })).statusCode).toBe(409);
+    expect((await directAction({ actor: "staff-a", command: "reconcile", reason: "located send in test channel", messageId: "21" })).statusCode).toBe(200);
+    expect((await prisma.cashoutAnnouncement.findUniqueOrThrow({ where: { id: queued.id } })).telegramMessageId).toBe("21");
 
     const retired = await prisma.leaderboardTelegramOutbox.create({ data: {
       workspaceId: workspace.id, ownerCoadminUserId: owner.id, botIntegrationId: integration.id,
