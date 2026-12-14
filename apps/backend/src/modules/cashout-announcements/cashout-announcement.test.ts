@@ -105,7 +105,7 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
     vi.stubEnv("PICASSO_ATLAS_CHANNEL_ID", "-100123");
     expect(await settingsRead()).toMatchObject({ automatic: false, manual: true });
 
-    const direct = { ...manual, eventId: randomUUID(), reference: "external:direct", gameId: "yolo", gameName: "YOLO" };
+    const direct = { ...base, source: "manual", eventId: randomUUID(), gameId: "yolo", gameName: "YOLO" };
     failWake = true;
     const queued = (await call("/events", direct)).json();
     expect(queued.status).toBe("pending");
@@ -117,7 +117,12 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
     expect(committedWakes.filter(id => id === queuedJob.id)).toHaveLength(2);
     expect((await call("/events", direct)).json().id).toBe(queued.id);
     const attestation = await prisma.cashoutAnnouncementAudit.findMany({ where: { announcementId: queued.id } });
-    expect(attestation).toMatchObject([{ action: "confirm_completed", actor: "staff-a" }]);
+    expect(attestation).toMatchObject([{ action: "confirm_completed", actor: "staff-a",
+      detail: { verificationMethod: "owner-attestation" } }]);
+    expect(await prisma.cashoutAnnouncement.findUniqueOrThrow({ where: { id: queued.id } })).toMatchObject({
+      reference: "manual:" + direct.eventId, verifier: "staff-a", verificationReference: null
+    });
+    expect((await call("/events", { ...direct, amountCents: 506 })).json().code).toBe("SUBMISSION_CONFLICT");
     expect((await call("/events", manual)).json().status).toBe("held");
     vi.stubEnv("PICASSO_VERIFICATION_STANDARD", "staff-attestation");
     expect((await call("/settings", { actor: "staff-a", automatic: true, manual: true })).statusCode).toBe(200);
@@ -172,6 +177,19 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
     expect((await directAction({ actor: "staff-a", command: "retry", reason: "would duplicate an uncertain send" })).statusCode).toBe(409);
     expect((await directAction({ actor: "staff-a", command: "reconcile", reason: "located send in test channel", messageId: "21" })).statusCode).toBe(200);
     expect((await prisma.cashoutAnnouncement.findUniqueOrThrow({ where: { id: queued.id } })).telegramMessageId).toBe("21");
+
+    const separate = { ...direct, eventId: randomUUID() };
+    const retries = await Promise.all([call("/events", separate), call("/events", separate)]);
+    expect(retries.map(response => response.statusCode)).toEqual([200, 200]);
+    const separateId = retries[0].json().id;
+    expect(separateId).not.toBe(queued.id);
+    expect(retries[1].json().id).toBe(separateId);
+    expect(await prisma.leaderboardTelegramOutbox.count({ where: { idempotencyKey: "cashout:" + separateId + ":1" } })).toBe(1);
+    await call("/settings", { actor: "staff-a", automatic: true, manual: false });
+    const disabled = { ...direct, eventId: randomUUID() };
+    expect((await call("/events", disabled)).json().code).toBe("MANUAL_DISABLED");
+    expect(await prisma.cashoutAnnouncement.count({ where: { eventId: disabled.eventId } })).toBe(0);
+    expect((await call("/events", separate)).json().id).toBe(separateId);
 
     const retired = await prisma.leaderboardTelegramOutbox.create({ data: {
       workspaceId: workspace.id, ownerCoadminUserId: owner.id, botIntegrationId: integration.id,

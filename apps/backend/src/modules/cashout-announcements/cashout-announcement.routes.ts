@@ -11,7 +11,7 @@ const actor = z.string().trim().min(1).max(120);
 const cents = z.number().int().min(1).max(2147483647);
 const fields = z.object({ gameId: z.string().regex(/^[a-z0-9_]{1,40}$/), gameName: label, amountCents: cents });
 const submission = fields.extend({
-  eventId: z.string().uuid(), reference, actor, source: z.enum(["automatic", "manual"]),
+  eventId: z.string().uuid(), reference: reference.optional(), actor, source: z.enum(["automatic", "manual"]),
   completed: z.literal(true), occurredAt: z.string().datetime().optional()
 }).strict();
 const action = z.object({
@@ -75,8 +75,10 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
     if (!input.success) return reply.code(400).send({ error: "Invalid announcement event" });
     const scope = await integration();
     if (!scope) return reply.code(503).send({ error: "Announcement destination unavailable" });
-    const { completed: _, occurredAt, ...data } = input.data;
-    if (data.source === "automatic" && (!occurredAt || Date.parse(occurredAt) > Date.now() || !/^picasso:out-[0-9]+$/.test(data.reference))) {
+    const { completed: _, occurredAt, reference: submittedReference, ...event } = input.data;
+    const ownerAttestation = event.source === "manual" && submittedReference === undefined;
+    const data = { ...event, reference: submittedReference ?? "manual:" + event.eventId };
+    if (data.source === "automatic" && (!occurredAt || Date.parse(occurredAt) > Date.now() || !/^picasso:out-[0-9]+$/.test(submittedReference ?? ""))) {
       return reply.code(400).send({ error: "Invalid automatic payout identity or time" });
     }
     const inputHash = createHash("sha256").update(JSON.stringify(input.data)).digest("hex");
@@ -88,6 +90,15 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
       const eligible = manual ? policy?.manual : approved && policy?.automatic && policy.automaticSince &&
         occurredAt && Date.parse(occurredAt) >= policy.automaticSince.getTime();
       const publish = eligible && scope.postingEnabled && process.env.PICASSO_PUBLICATION_APPROVED === "true";
+      if (ownerAttestation && !publish) {
+        const existing = await tx.cashoutAnnouncement.findUnique({
+          where: { integrationId_eventId: { integrationId: scope.id, eventId: data.eventId } }
+        });
+        if (existing) return { row: existing, jobId: undefined };
+        if (process.env.PICASSO_PUBLICATION_APPROVED !== "true") return { blocked: "PUBLICATION_NOT_APPROVED" };
+        if (!policy?.manual) return { blocked: "MANUAL_DISABLED" };
+        return { blocked: "CHANNEL_POSTING_DISABLED" };
+      }
       const row = await tx.cashoutAnnouncement.upsert({
         where: { integrationId_eventId: { integrationId: scope.id, eventId: data.eventId } },
         update: {},
@@ -95,7 +106,7 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
           ...data, ...key, inputHash, status: publish ? "pending" : "held",
           payoutKey: data.reference,
           verifier: manual ? data.actor : approved ? "policy:staff-attestation" : null,
-          verificationReference: manual || approved ? data.reference : null,
+          verificationReference: (manual && !ownerAttestation) || approved ? data.reference : null,
           workspaceId: scope.workspaceId, ownerCoadminUserId: scope.ownerCoadminUserId
         }
       });
@@ -103,7 +114,8 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
         await tx.cashoutAnnouncementAudit.upsert({
           where: { id: row.id }, update: {},
           create: { id: row.id, integrationId: scope.id, announcementId: row.id, actor: data.actor,
-            action: "confirm_completed", detail: { reference: data.reference, amountCents: data.amountCents, gameId: data.gameId } }
+            action: "confirm_completed", detail: { reference: data.reference, amountCents: data.amountCents, gameId: data.gameId,
+              ...(ownerAttestation ? { verificationMethod: "owner-attestation" } : {}) } }
         });
       }
       if (row.inputHash === inputHash && row.status === "pending" && row.revision === 1) {
@@ -119,13 +131,23 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
         return { row, jobId: job.status === "QUEUED" && !job.nextAttemptAt ? job.id : undefined };
       }
       return { row, jobId: undefined };
-    }).catch(error => {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") return null;
+    }).catch(async error => {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+        if (ownerAttestation) {
+          // A concurrent retry can race on any of the unique indexes. Recover its committed receipt.
+          const existing = await app.prisma.cashoutAnnouncement.findUnique({
+            where: { integrationId_eventId: { integrationId: scope.id, eventId: data.eventId } }
+          });
+          if (existing) return { row: existing, jobId: undefined };
+        }
+        return null;
+      }
       throw error;
     });
     if (!committed) return reply.code(409).send({ error: "This payout already has an announcement" });
+    if (!committed.row) return reply.code(409).send({ code: committed.blocked });
     const { row, jobId } = committed;
-    if (row.inputHash !== inputHash) return reply.code(409).send({ error: "Event identity conflict" });
+    if (row.inputHash !== inputHash) return reply.code(409).send({ code: "SUBMISSION_CONFLICT", error: "Event identity conflict" });
     wakeDelivery(jobId);
     return { id: row.id, eventId: row.eventId, status: row.status };
   });
