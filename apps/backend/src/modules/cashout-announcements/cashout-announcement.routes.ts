@@ -57,6 +57,13 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
     return row ? { ...row, channelId } : null;
   };
 
+  function wakeDelivery(jobId: string | undefined): void {
+    if (!jobId) return;
+    void app.leaderboardTelegramOutbox.wake(jobId).catch(() => {
+      app.log.warn({ outboxId: jobId }, "Cash-out announcement wake failed; maintenance will retry");
+    });
+  }
+
   app.post("/preview", async (req, reply) => {
     const input = fields.strict().safeParse(req.body);
     if (!input.success) return reply.code(400).send({ error: "Invalid announcement fields" });
@@ -73,7 +80,7 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
       return reply.code(400).send({ error: "Invalid automatic payout identity or time" });
     }
     const inputHash = createHash("sha256").update(JSON.stringify(input.data)).digest("hex");
-    const row = await app.prisma.$transaction(async tx => {
+    const committed = await app.prisma.$transaction(async tx => {
       const key = { integrationId: scope.id, channelId: scope.channelId };
       const policy = await tx.cashoutAnnouncementSettings.findUnique({ where: { integrationId_channelId: key } });
       const manual = data.source === "manual";
@@ -101,20 +108,25 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
       }
       if (row.inputHash === inputHash && row.status === "pending" && row.revision === 1) {
         const idempotencyKey = "cashout:" + row.id + ":1";
-        await tx.leaderboardTelegramOutbox.upsert({
+        const job = await tx.leaderboardTelegramOutbox.upsert({
           where: { idempotencyKey }, update: {},
+          select: { id: true, status: true, nextAttemptAt: true },
           create: { workspaceId: scope.workspaceId, ownerCoadminUserId: scope.ownerCoadminUserId,
             botIntegrationId: scope.id, jobType: "PUBLISH_CASHOUT_ANNOUNCEMENT", idempotencyKey,
             payloadJson: { announcementId: row.id, revision: 1, operation: "send" } }
         });
+        // An idempotent replay can wake a queued job, but must not skip retry backoff.
+        return { row, jobId: job.status === "QUEUED" && !job.nextAttemptAt ? job.id : undefined };
       }
-      return row;
+      return { row, jobId: undefined };
     }).catch(error => {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") return null;
       throw error;
     });
-    if (!row) return reply.code(409).send({ error: "This payout already has an announcement" });
+    if (!committed) return reply.code(409).send({ error: "This payout already has an announcement" });
+    const { row, jobId } = committed;
     if (row.inputHash !== inputHash) return reply.code(409).send({ error: "Event identity conflict" });
+    wakeDelivery(jobId);
     return { id: row.id, eventId: row.eventId, status: row.status };
   });
 
@@ -244,15 +256,19 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
             detail: { reason: data.reason, priorRevision: row.revision, priorGame: row.gameName, priorAmountCents: row.amountCents } }
         });
         if (operation) {
-          await tx.leaderboardTelegramOutbox.create({
+          const job = await tx.leaderboardTelegramOutbox.create({
+            select: { id: true },
             data: { workspaceId: scope.workspaceId, ownerCoadminUserId: scope.ownerCoadminUserId,
               botIntegrationId: scope.id, jobType: "PUBLISH_CASHOUT_ANNOUNCEMENT",
               idempotencyKey: "cashout:" + row.id + ":" + revision, payloadJson: { announcementId: row.id, revision, operation } }
           });
+          return { code: 200, id: row.id, jobId: job.id };
         }
         return { code: 200, id: row.id };
       });
-      return reply.code(result.code).send(result);
+      const { jobId, ...response } = result;
+      wakeDelivery(jobId);
+      return reply.code(response.code).send(response);
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
         return reply.code(409).send({ error: "This payout already has an announcement" });

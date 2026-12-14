@@ -48,7 +48,17 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
     vi.stubEnv("PICASSO_ATLAS_CHANNEL_ID", "-100123");
     vi.stubEnv("PICASSO_PUBLICATION_APPROVED", "false");
     vi.stubEnv("PICASSO_VERIFICATION_STANDARD", "");
+    const committedWakes: string[] = [];
+    let failWake = false;
+    const sendWake = vi.fn(async (jobId: string) => {
+      // This query is outside the intake transaction. A premature wake cannot see the row.
+      const job = await prisma.leaderboardTelegramOutbox.findUniqueOrThrow({ where: { id: jobId } });
+      committedWakes.push(job.id);
+      if (failWake) throw new Error("Redis unavailable");
+    });
+    const dispatchOutbox = new LeaderboardTelegramOutboxService(prisma, sendWake);
     app.decorate("prisma", prisma);
+    app.decorate("leaderboardTelegramOutbox", dispatchOutbox);
     await app.register(cashoutAnnouncementRoutes);
     const call = (url: string, payload: object) => app.inject({ method: "POST", url, headers, payload });
     const base = { gameId: "juwa", gameName: "Juwa", amountCents: 505, actor: "staff-a", completed: true };
@@ -56,6 +66,7 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
     expect((await app.inject({ method: "POST", url: "/events", payload: manual })).statusCode).toBe(403);
     const held = (await call("/events", manual)).json();
     expect(held.status).toBe("held");
+    expect(sendWake).not.toHaveBeenCalled();
     expect((await call("/events", manual)).json().id).toBe(held.id);
     expect((await call("/events", { ...manual, eventId: randomUUID(), actor: "staff-c" })).statusCode).toBe(409);
     expect((await call("/events", { ...manual, amountCents: 506 })).statusCode).toBe(409);
@@ -89,8 +100,15 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
     expect(await settingsRead()).toMatchObject({ automatic: false, manual: true });
 
     const direct = { ...manual, eventId: randomUUID(), reference: "external:direct", gameId: "yolo", gameName: "YOLO" };
+    failWake = true;
     const queued = (await call("/events", direct)).json();
     expect(queued.status).toBe("pending");
+    const queuedJob = await prisma.leaderboardTelegramOutbox.findUniqueOrThrow({ where: { idempotencyKey: "cashout:" + queued.id + ":1" } });
+    await vi.waitFor(() => expect(committedWakes).toContain(queuedJob.id));
+    expect((await prisma.leaderboardTelegramOutbox.findUniqueOrThrow({ where: { id: queuedJob.id } })).status).toBe("QUEUED");
+    failWake = false;
+    await dispatchOutbox.resumePending();
+    expect(committedWakes.filter(id => id === queuedJob.id)).toHaveLength(2);
     expect((await call("/events", direct)).json().id).toBe(queued.id);
     const attestation = await prisma.cashoutAnnouncementAudit.findMany({ where: { announcementId: queued.id } });
     expect(attestation).toMatchObject([{ action: "confirm_completed", actor: "staff-a" }]);
@@ -107,6 +125,7 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
     expect(await prisma.leaderboardTelegramOutbox.count({ where: { workspaceId: workspace.id, jobType: "PUBLISH_CASHOUT_ANNOUNCEMENT" } })).toBe(3);
     const automaticRow = await prisma.cashoutAnnouncement.findFirstOrThrow({ where: { eventId: automatic.eventId } });
     const autoJob = await prisma.leaderboardTelegramOutbox.findUniqueOrThrow({ where: { idempotencyKey: "cashout:" + automaticRow.id + ":1" } });
+    await vi.waitFor(() => expect(committedWakes.filter(id => id === autoJob.id)).toHaveLength(2));
     const manualJob = await prisma.leaderboardTelegramOutbox.findUniqueOrThrow({ where: { idempotencyKey: "cashout:" + queued.id + ":1" } });
     const sendMessage = vi.fn().mockResolvedValueOnce({ messageId: 20 })
       .mockRejectedValueOnce(new LeaderboardTelegramApiError({ httpStatus: 429, description: "Retry later", retryAfterSeconds: 120, permanent: false }))
@@ -118,8 +137,7 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
       sendMessage
     } as unknown as LeaderboardTelegramClient;
     const processor = new LeaderboardTelegramProcessor({ prisma, outbox, client, encryptionKey });
-    await processor.processJob(autoJob.id);
-    await processor.processJob(autoJob.id);
+    await Promise.all([processor.processJob(autoJob.id), processor.processJob(autoJob.id)]);
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(sendMessage.mock.calls[0]?.[2]).toBe(formatCashoutAnnouncement("Juwa", 505));
     expect((await prisma.cashoutAnnouncement.findUniqueOrThrow({ where: { id: automaticRow.id } })).telegramMessageId).toBe("20");
@@ -127,6 +145,9 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
     const retry = await prisma.leaderboardTelegramOutbox.findUniqueOrThrow({ where: { id: manualJob.id } });
     expect(retry.status).toBe("RETRY_SCHEDULED");
     expect(retry.nextAttemptAt!.getTime() - Date.now()).toBeGreaterThan(110_000);
+    const wakesBeforeDelayedReplay = sendWake.mock.calls.length;
+    expect((await call("/events", direct)).json().id).toBe(queued.id);
+    expect(sendWake).toHaveBeenCalledTimes(wakesBeforeDelayedReplay);
     await prisma.leaderboardTelegramOutbox.update({ where: { id: manualJob.id }, data: { nextAttemptAt: new Date(0) } });
     await processor.processJob(manualJob.id);
     await processor.processJob(manualJob.id);
