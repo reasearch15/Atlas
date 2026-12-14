@@ -69,8 +69,25 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
     expect((await action({ actor: "staff-a", command: "release", reason: "operator attempted release while disabled" })).statusCode).toBe(409);
     expect((await call("/events", { ...manual, eventId: randomUUID(), reference: "invalid reference" })).statusCode).toBe(400);
     expect((await call("/events", { ...manual, eventId: randomUUID(), completed: false })).statusCode).toBe(400);
+    const settingsRead = async () => (await app.inject({ method: "GET", url: "/", headers })).json().settings;
+    expect(await settingsRead()).toEqual({ automatic: false, manual: false });
+    const deniedSettings = await call("/settings", { actor: "staff-a", automatic: true, manual: true });
+    expect(deniedSettings.statusCode).toBe(409);
+    expect(deniedSettings.json().code).toBe("PUBLICATION_NOT_APPROVED");
+    expect(await settingsRead()).toEqual({ automatic: false, manual: false });
     vi.stubEnv("PICASSO_PUBLICATION_APPROVED", "true");
-    expect((await call("/settings", { actor: "staff-a", automatic: false, manual: true })).statusCode).toBe(200);
+    const saved = await call("/settings", { actor: "staff-a", automatic: false, manual: true });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json()).toEqual({ automatic: false, manual: true });
+    expect(await settingsRead()).toMatchObject({ automatic: false, manual: true });
+    vi.stubEnv("PICASSO_ATLAS_INTEGRATION_ID", secondIntegration.id);
+    vi.stubEnv("PICASSO_ATLAS_CHANNEL_ID", "-100124");
+    expect(await settingsRead()).toEqual({ automatic: false, manual: false });
+    expect((await call("/settings", { actor: "staff-b", automatic: true, manual: false })).json()).toEqual({ automatic: true, manual: false });
+    vi.stubEnv("PICASSO_ATLAS_INTEGRATION_ID", integration.id);
+    vi.stubEnv("PICASSO_ATLAS_CHANNEL_ID", "-100123");
+    expect(await settingsRead()).toMatchObject({ automatic: false, manual: true });
+
     const direct = { ...manual, eventId: randomUUID(), reference: "external:direct", gameId: "yolo", gameName: "YOLO" };
     const queued = (await call("/events", direct)).json();
     expect(queued.status).toBe("pending");
@@ -172,9 +189,9 @@ it.runIf(Boolean(process.env.CASHOUT_INTEGRATION_TEST_DATABASE))("queues admin-c
   } finally {
     await app.close();
     await prisma.leaderboardTelegramOutbox.deleteMany({ where: { workspaceId: workspace.id } });
-    await prisma.cashoutAnnouncementAudit.deleteMany({ where: { integrationId: integration.id } });
+    await prisma.cashoutAnnouncementAudit.deleteMany({ where: { integrationId: { in: [integration.id, secondIntegration.id] } } });
     await prisma.cashoutAnnouncement.deleteMany({ where: { integrationId: integration.id } });
-    await prisma.cashoutAnnouncementSettings.deleteMany({ where: { integrationId: integration.id } });
+    await prisma.cashoutAnnouncementSettings.deleteMany({ where: { integrationId: { in: [integration.id, secondIntegration.id] } } });
     await prisma.engagementThoughtPost.deleteMany({ where: { workspaceId: workspace.id } });
     await prisma.engagementThoughtCycle.deleteMany({ where: { workspaceId: workspace.id } });
     await prisma.engagementThought.delete({ where: { id: thought.id } });

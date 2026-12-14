@@ -170,24 +170,24 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
 
   app.post("/settings", async (req, reply) => {
     const input = z.object({ actor, automatic: z.boolean(), manual: z.boolean() }).strict().safeParse(req.body);
-    if (!input.success) return reply.code(400).send({ error: "Invalid settings" });
+    if (!input.success) return reply.code(400).send({ code: "INVALID_PUBLICATION_SETTINGS", error: "Both publication settings must be booleans" });
     const scope = await integration();
     if (!scope) return reply.code(503).send({ error: "Announcement destination unavailable" });
     const { actor: staff, ...settings } = input.data;
     if ((settings.automatic || settings.manual) && process.env.PICASSO_PUBLICATION_APPROVED !== "true") {
-      return reply.code(409).send({ error: "Public publication approval is required" });
+      return reply.code(409).send({ code: "PUBLICATION_NOT_APPROVED", error: "Public publication approval is required" });
     }
     const key = { integrationId: scope.id, channelId: scope.channelId };
-    await app.prisma.$transaction(async tx => {
+    return app.prisma.$transaction(async tx => {
       const previous = await tx.cashoutAnnouncementSettings.findUnique({ where: { integrationId_channelId: key } });
       const automaticSince = settings.automatic ? (previous?.automaticSince ?? new Date()) : null;
-      await tx.cashoutAnnouncementSettings.upsert({
+      const saved = await tx.cashoutAnnouncementSettings.upsert({
         where: { integrationId_channelId: key }, create: { ...key, ...settings, automaticSince },
-        update: { ...settings, automaticSince }
+        update: { ...settings, automaticSince }, select: { automatic: true, manual: true }
       });
-      await tx.cashoutAnnouncementAudit.create({ data: { integrationId: scope.id, actor: staff, action: "settings", detail: settings } });
+      await tx.cashoutAnnouncementAudit.create({ data: { integrationId: scope.id, actor: staff, action: "settings", detail: saved } });
+      return saved;
     });
-    return settings;
   });
 
   app.post("/:id/actions", async (req, reply) => {
