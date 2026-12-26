@@ -168,6 +168,44 @@ retries, failed or stuck deliveries, and uncertain sends. A queue item becomes
 stuck after two minutes past its due time. Reconcile uncertain sends in Picasso
 before retrying. The check does not send, replay, or modify announcements.
 
+### Top 3 Games by Cash-out Activity
+
+For local integration tests, set `TOP_GAMES_INTEGRATION_TEST_DATABASE` to
+an empty, migrated, disposable PostgreSQL database. Use a separate database
+for `CASHOUT_INTEGRATION_TEST_DATABASE` because its engagement test sweeps
+every integration. Never point either test variable at production.
+
+The feature defaults to disabled. Apply the additive Atlas migration
+`20261226120000_top_games` before starting the updated backend. Regenerate
+Prisma Client during the build. Picasso needs the updated application only.
+Keep its existing production ledger and loopback listener.
+
+Set Atlas `PICASSO_RANKING_PORT` to the existing Picasso HTTP listener port.
+Both applications must use the same current `PICASSO_ATLAS_TOKEN` to derive
+the ranking-only bearer. Coordinate token rotation across both processes.
+Keep the existing integration, channel and publication approval controls.
+Do not expose `/internal/top-games` through a public proxy. Confirm the proxy
+sets forwarding headers and that external requests receive 404.
+
+After both builds are running, preview in Picasso with the toggle off.
+Check the names, selected hours and disclaimer. Confirm no outbox job was
+created and check individual cash-out and Thought delivery health separately.
+Enable only when publication is approved. Slots are UTC elapsed intervals
+anchored at 00:15 UTC on the Unix epoch. The dashboard displays Chicago time.
+Restart recovery skips elapsed slots and evaluates only the current one.
+
+Review Top 3 publication history in Picasso. The existing individual cash-out
+health probe does not report Top 3 failures. A job can make four attempts
+including the first. The regular sweep resumes due retries. For an unknown
+result inspect Telegram before reconciling with the message ID or ABSENT.
+Reconciliation never resends. A manually confirmed post uses its scheduled
+slot as the approximate publication time.
+
+For rollback, disable Top 3, let in-flight attempts finish and reconcile
+unknown results before restoring older application builds. Retain the
+additive schema and publication history. Avoid reverting the shared outbox
+while Top 3 jobs remain active.
+
 ### Suppress individual public leaderboard movement messages
 
 Set `ATLAS_SUPPRESS_RANK_ANNOUNCEMENTS_INTEGRATION_ID` in the shared Atlas environment

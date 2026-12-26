@@ -309,6 +309,7 @@ enum LeaderboardEligibilityVerificationSource {
 
 enum LeaderboardTelegramJobType {
   PUBLISH_CASHOUT_ANNOUNCEMENT
+  PUBLISH_TOP_GAMES_ANNOUNCEMENT
   REFRESH_PUBLIC_LEADERBOARD
   POST_RANK_ANNOUNCEMENT
   VERIFY_MEMBERSHIP
@@ -2361,7 +2362,29 @@ model CashoutAnnouncementSettings {
   manual Boolean @default(false)
 
   @@id([integrationId, channelId])
+  topGamesEnabled Boolean @default(false) @map("top_games_enabled")
+  topGamesIntervalHours Int @default(6) @map("top_games_interval_hours")
+  topGamesMaxLookbackHours Int @default(72) @map("top_games_max_lookback_hours")
+  topGamesNextRunAt DateTime? @map("top_games_next_run_at")
+  topGamesLastPublishedAt DateTime? @map("top_games_last_published_at")
   @@map("cashout_announcement_settings")
+}
+
+model TopGamePublication {
+  id String @id @default(uuid()) @db.Uuid
+  integrationId String @map("integration_id") @db.Uuid
+  channelId String @map("channel_id")
+  scheduledAt DateTime @map("scheduled_at")
+  expiresAt DateTime @map("expires_at")
+  maxHours Int @map("max_hours")
+  snapshot Json?
+  status String @default("queued")
+  errorCode String? @map("error_code")
+  publishedAt DateTime? @map("published_at")
+  telegramMessageId String? @map("telegram_message_id")
+
+  @@unique([integrationId, channelId, scheduledAt])
+  @@map("top_game_publications")
 }
 
 model CashoutAnnouncementAudit {

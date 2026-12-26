@@ -1,3 +1,4 @@
+import { dispatchTopGames, unavailableTopGames } from "../../cashout-announcements/top-games";
 import { formatCashoutAnnouncement } from "../../cashout-announcements/cashout-announcement.routes";
 import type { LeaderboardTelegramArtifactType, LeaderboardTelegramJobType, Prisma, PrismaClient } from "@prisma/client";
 import {
@@ -96,6 +97,7 @@ export class LeaderboardTelegramProcessor {
     const claimed = await this.prisma.leaderboardTelegramOutbox.updateMany({
       where: {
         id: jobId,
+        OR: [{ jobType: { not: "PUBLISH_TOP_GAMES_ANNOUNCEMENT" } }, { nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }],
         status: { in: [...CLAIMABLE_OUTBOX_STATUSES] }
       },
       data: {
@@ -140,6 +142,7 @@ export class LeaderboardTelegramProcessor {
     });
 
     if (!integration || integration.disconnectedAt || integration.workspaceId !== row.workspaceId) {
+      if (row.jobType === "PUBLISH_TOP_GAMES_ANNOUNCEMENT") return unavailableTopGames(this.prisma, row);
       await this.markCashoutDispatchUnavailable(row.jobType, row.payloadJson);
       await this.failPermanent(row.id, integration?.id ?? null, "INTEGRATION_MISSING", "Bot integration missing or disconnected");
       return;
@@ -157,11 +160,15 @@ export class LeaderboardTelegramProcessor {
     try {
       token = decryptSecret(integration.encryptedBotToken as unknown as EncryptedSecret, this.encryptionKey);
     } catch {
+      if (row.jobType === "PUBLISH_TOP_GAMES_ANNOUNCEMENT") return unavailableTopGames(this.prisma, row);
       await this.markCashoutDispatchUnavailable(row.jobType, row.payloadJson);
       await this.failPermanent(row.id, integration.id, "TOKEN_DECRYPT_FAILED", "Stored bot token could not be decrypted");
       return;
     }
 
+    if (row.jobType === "PUBLISH_TOP_GAMES_ANNOUNCEMENT") {
+      return dispatchTopGames(this.prisma, row, integration, this.client, token);
+    }
     try {
       switch (row.jobType) {
         case "PUBLISH_CASHOUT_ANNOUNCEMENT":

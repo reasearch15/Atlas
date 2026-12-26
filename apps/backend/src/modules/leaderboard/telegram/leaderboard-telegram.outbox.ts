@@ -385,6 +385,8 @@ export class LeaderboardTelegramOutboxService {
     await this.prisma.leaderboardTelegramOutbox.updateMany({
       where: {
         status: "DISPATCHING",
+        // Top Games has a separate send marker. Its sweep reconciles interrupted sends.
+        jobType: { not: "PUBLISH_TOP_GAMES_ANNOUNCEMENT" },
         updatedAt: { lte: staleBefore }
       },
       data: {

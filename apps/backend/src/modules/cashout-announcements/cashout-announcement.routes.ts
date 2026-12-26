@@ -1,3 +1,4 @@
+import { registerTopGames } from "./top-games.routes";
 import { decryptSecret, type EncryptedSecret } from "@atlas/shared/session-encryption";
 import { HttpLeaderboardTelegramClient } from "../leaderboard/telegram/leaderboard-telegram.client";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -56,6 +57,8 @@ export const cashoutAnnouncementRoutes: FastifyPluginAsync = async app => {
     });
     return row ? { ...row, channelId } : null;
   };
+
+  registerTopGames(app, integration);
 
   function wakeDelivery(jobId: string | undefined): void {
     if (!jobId) return;

@@ -1,3 +1,4 @@
+import { sweepTopGames } from "../../cashout-announcements/top-games";
 import fp from "fastify-plugin";
 import {
   decryptSecret,
@@ -82,6 +83,7 @@ export const leaderboardTelegramPlugin = fp(async (app) => {
   app.decorate("leaderboardTelegramWorker", startLeaderboardTelegramWorker(app));
 
   setTimeout(() => {
+    void sweepTopGames(app);
     void resumeLeaderboardTelegramOutboxSafely(outbox, app.log);
     void completeExpiredCompetitionsSafely(lifecycleDomain, app.log);
     void runEngagementSweepSafely(engagement, app.log);
@@ -89,6 +91,7 @@ export const leaderboardTelegramPlugin = fp(async (app) => {
   }, 2_500);
 
   const maintenance = setInterval(() => {
+    void sweepTopGames(app);
     void resumeLeaderboardTelegramOutboxSafely(outbox, app.log);
     void completeExpiredCompetitionsSafely(lifecycleDomain, app.log);
     void runEngagementSweepSafely(engagement, app.log);
