@@ -36,7 +36,9 @@ export function registerTopGames(app: FastifyInstance, integration: () => Promis
     const input = z.object({ maxHours }).strict().safeParse(req.body);
     if (!input.success) return reply.code(400).send();
     try {
-      const result = await fetchRanking(new Date(), input.data.maxHours);
+      const key = await scope();
+      if (!key) return reply.code(503).send();
+      const result = await fetchRanking(db, key, new Date(), input.data.maxHours);
       return { html: result.games.length ? formatTopGames(result) : null };
     } catch { return reply.code(503).send({ error: "Ranking unavailable" }); }
   });

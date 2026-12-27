@@ -30,24 +30,86 @@ function destination(): Scope | null {
 export function formatTopGames(r: Ranking) {
   if (r.games.length !== 3) throw new Error("Incomplete ranking");
   const lines = r.games.map(({ name }, i) => ["🥇", "🥈", "🥉"][i] + " " + name.replaceAll("&", "&amp;"));
-  return ["🔥 <b>Top 3 Games by Cash-out Activity</b> 🔥", ...lines,
-    "Based on completed cash-outs over the past " + r.hours + " hours.\nHistorical cash-out activity does not indicate future winning odds."].join("\n\n");
+  return ["🔥 <b>Top 3 Games by Cash-out Announcement Activity</b> 🔥", ...lines,
+    "Based on cash-out announcements published over the past " + r.hours + " hours, including owner-confirmed manual announcements.\nHistorical cash-out activity does not indicate future winning odds."].join("\n\n");
 }
 
-export async function fetchRanking(at: Date, maxHours: number): Promise<Ranking> {
+export async function fetchGameCatalog() {
   const port = Number(process.env.PICASSO_RANKING_PORT);
   const secret = process.env.PICASSO_ATLAS_TOKEN;
   if (!Number.isInteger(port) || port < 1 || port > 65535 || !secret || secret.length < 32) throw new Error("Ranking unavailable");
   const url = new URL("http://127.0.0.1:" + port + "/internal/top-games");
-  url.searchParams.set("at", String(at.getTime()));
-  url.searchParams.set("hours", String(maxHours));
+  url.searchParams.set("view", "catalog");
   const token = createHmac("sha256", secret).update("picasso:top-games:v1").digest("hex");
   const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(3000),
     headers: { Authorization: "Bearer " + token } });
   if (!response.ok) throw new Error("Ranking unavailable");
-  const result = ranking.parse(await response.json());
-  if (result.hours > maxHours || (!result.games.length && result.hours !== maxHours)) throw new Error("Invalid ranking window");
-  return result;
+  const { games } = z.object({ games: z.array(game).min(1) }).strict().parse(await response.json());
+  const catalog = new Map(games.map(g => [g.id, g.name]));
+  if (catalog.size !== games.length || new Set(catalog.values()).size !== games.length) throw new Error("Ambiguous game catalog");
+  return catalog;
+}
+
+type Publication = {
+  gameId: string;
+  publishedAt: Date;
+  messageId: string;
+  payoutKey: string | null;
+  reference: string;
+};
+
+// The query orders automatic posts first so a linked manual repost cannot
+// change the game's identity or refresh its timestamp. Never infer a link
+// from a name, amount, correction note or proximity in time.
+export function rankAnnouncements(rows: Publication[], catalog: ReadonlyMap<string, string>, at: Date, maxHours: number): Ranking {
+  const seenMessages = new Set<string>();
+  const seenPayments = new Set<string>();
+  const buckets = Array.from({ length: maxHours / 3 }, () => [] as Publication[]);
+  for (const row of rows) {
+    const age = at.getTime() - row.publishedAt.getTime();
+    if (!(age > 0 && age <= maxHours * HOUR) || !catalog.has(row.gameId)) continue;
+    const keys = [row.payoutKey, row.reference].filter((key): key is string => !!key && /^picasso:out-[0-9]+$/.test(key));
+    const duplicate = seenMessages.has(row.messageId) || keys.some(key => seenPayments.has(key));
+    seenMessages.add(row.messageId);
+    for (const key of keys) seenPayments.add(key);
+    if (!duplicate) buckets[Math.ceil(age / (3 * HOUR)) - 1]!.push(row);
+  }
+  const totals = new Map<string, { count: number; latest: number }>();
+  for (const [index, bucket] of buckets.entries()) {
+    for (const row of bucket) {
+      const tally = totals.get(row.gameId) ?? { count: 0, latest: 0 };
+      tally.count++;
+      tally.latest = Math.max(tally.latest, row.publishedAt.getTime());
+      totals.set(row.gameId, tally);
+    }
+    if (totals.size >= 3) {
+      const games = [...totals].sort(([a, x], [b, y]) =>
+        y.count - x.count || y.latest - x.latest || (a < b ? -1 : a > b ? 1 : 0)
+      ).slice(0, 3).map(([id]) => ({ id, name: catalog.get(id)! }));
+      return { hours: (index + 1) * 3, games };
+    }
+  }
+  return { hours: maxHours, games: [] };
+}
+
+export async function fetchRanking(db: PrismaClient, scope: Scope, at: Date, maxHours: number): Promise<Ranking> {
+  const catalog = await fetchGameCatalog();
+  // One row per unique event. EXISTS avoids multiplying posts by audit history.
+  const rows = await db.$queryRaw<Publication[]>`
+    SELECT a.game_id AS "gameId", a.published_at AS "publishedAt",
+           a.telegram_message_id AS "messageId", a.payout_key AS "payoutKey", a.reference
+    FROM cashout_announcements a
+    WHERE a.integration_id = ${scope.integrationId}::uuid AND a.channel_id = ${scope.channelId}
+      AND a.status = 'published' AND a.telegram_message_id ~ '^[1-9][0-9]*$'
+      AND a.published_at >= ${new Date(at.getTime() - hours.parse(maxHours) * HOUR)} AND a.published_at < ${at}
+      AND (a.source = 'automatic' OR (a.source = 'manual' AND EXISTS (
+        SELECT 1 FROM cashout_announcement_audit audit
+        WHERE audit.integration_id = a.integration_id AND audit.announcement_id = a.id
+          AND audit.action = 'confirm_completed'
+          AND audit.detail->>'verificationMethod' = 'owner-attestation'
+      )))
+    ORDER BY (a.source = 'automatic') DESC, a.published_at ASC, a.id ASC`;
+  return rankAnnouncements(rows, catalog, at, maxHours);
 }
 
 // UTC duration slots, anchored at :15. Never replay older missed slots.
@@ -170,7 +232,7 @@ export async function dispatchTopGames(db: PrismaClient, job: LeaderboardTelegra
   }
   let result: Ranking;
   try {
-    result = row.snapshot ? ranking.parse(row.snapshot) : await fetchRanking(row.scheduledAt, row.maxHours);
+    result = row.snapshot ? ranking.parse(row.snapshot) : await fetchRanking(db, scope, row.scheduledAt, row.maxHours);
   } catch { return retry(db, job, "RANKING_UNAVAILABLE"); }
   if (!result.games.length) return finish(db, job, "skipped", "INSUFFICIENT_GAMES");
   if (!row.snapshot) {
