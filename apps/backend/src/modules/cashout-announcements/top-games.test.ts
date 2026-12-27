@@ -22,7 +22,7 @@ it("anchors elapsed slots at :15 UTC across the Chicago clock change", () => {
   expect(nextSlot(new Date("2026-11-01T06:14Z"), 6).toISOString()).toBe("2026-11-01T06:15:00.000Z");
 });
 it("limits announcements to the names, actual window and factual disclaimer", () => {
-  expect(formatTopGames(ranking)).toBe("🔥 <b>Top 3 Games by Cash-out Announcement Activity</b> 🔥\n\n🥇 Juwa2\n\n🥈 Ultra Thunder\n\n🥉 Fire Kirin\n\nBased on cash-out announcements published over the past 12 hours, including owner-confirmed manual announcements.\nHistorical cash-out activity does not indicate future winning odds.");
+  expect(formatTopGames(ranking)).toBe("🔥 <b>Top 3 Games by Cash-out Announcement Activity</b> 🔥\n\n🥇 Juwa2\n\n🥈 Ultra Thunder\n\n🥉 Fire Kirin\n\nBased on cash-out announcements published over the past 12 hours.\nHistorical cash-out activity does not indicate future winning odds.");
 });
 it("authenticates loopback only, rejects invalid snapshots and forbids redirects", async () => {
   const key = randomUUID();

@@ -31,7 +31,7 @@ export function formatTopGames(r: Ranking) {
   if (r.games.length !== 3) throw new Error("Incomplete ranking");
   const lines = r.games.map(({ name }, i) => ["🥇", "🥈", "🥉"][i] + " " + name.replaceAll("&", "&amp;"));
   return ["🔥 <b>Top 3 Games by Cash-out Announcement Activity</b> 🔥", ...lines,
-    "Based on cash-out announcements published over the past " + r.hours + " hours, including owner-confirmed manual announcements.\nHistorical cash-out activity does not indicate future winning odds."].join("\n\n");
+    "Based on cash-out announcements published over the past " + r.hours + " hours.\nHistorical cash-out activity does not indicate future winning odds."].join("\n\n");
 }
 
 export async function fetchGameCatalog() {
